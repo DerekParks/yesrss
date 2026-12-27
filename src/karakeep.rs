@@ -6,7 +6,7 @@ use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Sqlite, SqliteExecutor, SqlitePool, Transaction};
+use sqlx::{Sqlite, SqliteExecutor, Transaction};
 use url::{Url, form_urlencoded};
 
 use crate::auth::User;
@@ -40,10 +40,6 @@ pub async fn account(db: impl SqliteExecutor<'_>, user_id: i64) -> sqlx::Result<
         .bind(user_id)
         .fetch_optional(db)
         .await
-}
-
-pub async fn account_users(db: &SqlitePool) -> sqlx::Result<Vec<i64>> {
-    sqlx::query_scalar("SELECT user_id FROM karakeep_accounts").fetch_all(db).await
 }
 
 async fn call(state: &AppState, acct: &Account, method: Method, path: &str, body: Option<&Value>) -> AppResult<Value> {
@@ -225,10 +221,8 @@ async fn status(State(state): State<AppState>, user: User) -> AppResult<Json<Val
         .bind(user.id)
         .fetch_one(&state.db)
         .await?;
-    let (matched, opened, read, engaged): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*) FILTER (WHERE r.saved = 1), COUNT(*) FILTER (WHERE e.opened_at IS NOT NULL),
-                COUNT(*) FILTER (WHERE r.saved = 0 AND e.opened_at IS NULL), COUNT(*)
-         FROM entry_ranks r JOIN entries e ON e.id = r.entry_id WHERE r.engaged = 1 AND e.user_id = ?",
+    let matched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM entry_ranks r JOIN entries e ON e.id = r.entry_id WHERE r.saved = 1 AND e.user_id = ?",
     )
     .bind(user.id)
     .fetch_one(&state.db)
@@ -239,10 +233,6 @@ async fn status(State(state): State<AppState>, user: User) -> AppResult<Json<Val
         "last_error": acct.last_error,
         "saves": saves,
         "matched": matched,
-        "opened": opened,
-        "read": read,
-        "engaged": engaged,
-        "needed": crate::ranking::MIN_ENGAGED,
     } })))
 }
 
@@ -275,15 +265,17 @@ async fn disconnect(State(state): State<AppState>, user: User) -> AppResult<Stat
     let mut tx = begin_write(&state.db).await?;
     forget(&mut tx, user.id).await?;
     tx.commit().await?;
+    state.wake_highlights.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Also drops the current picks, which the ranking then makes again without the bookmarks.
+/// What was read here stays: it is in `entries` and `feed_history`.
 async fn forget(tx: &mut Transaction<'static, Sqlite>, user_id: i64) -> sqlx::Result<()> {
     for sql in [
         "DELETE FROM karakeep_accounts WHERE user_id = ?",
         "DELETE FROM karakeep_saves WHERE user_id = ?",
         "DELETE FROM entry_ranks WHERE entry_id IN (SELECT id FROM entries WHERE user_id = ?)",
-        "DELETE FROM feed_history WHERE feed_id IN (SELECT id FROM feeds WHERE user_id = ?)",
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut **tx).await?;
     }

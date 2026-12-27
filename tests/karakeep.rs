@@ -279,7 +279,7 @@ async fn sync_picks_up_new_saves_and_survives_errors() {
 }
 
 #[tokio::test]
-async fn retention_keeps_the_counts_and_disconnecting_forgets_everything() {
+async fn retention_keeps_the_counts_and_disconnecting_forgets_the_bookmarks() {
     let t = TestApp::new().await;
     let (server, bookmarks) = karakeep().await;
     t.library(&bookmarks).await;
@@ -298,7 +298,8 @@ async fn retention_keeps_the_counts_and_disconnecting_forgets_everything() {
     assert_eq!(t.call(Method::DELETE, "/api/karakeep", None).await.0, StatusCode::NO_CONTENT);
     t.update().await;
     assert_eq!(t.highlights().await, Vec::<i64>::new());
-    for table in ["karakeep_accounts", "karakeep_saves", "entry_ranks", "feed_history"] {
+    assert_eq!(t.get("/api/highlights").await["engaged"], 0);
+    for table in ["karakeep_accounts", "karakeep_saves"] {
         let sql = sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}"));
         let n: i64 = sqlx::query_scalar(sql).fetch_one(&t.state.db).await.unwrap();
         assert_eq!(n, 0, "{table}");
@@ -306,9 +307,8 @@ async fn retention_keeps_the_counts_and_disconnecting_forgets_everything() {
 }
 
 #[tokio::test]
-async fn reading_and_opening_teach_the_ranking() {
+async fn reading_and_opening_teach_the_ranking_without_karakeep() {
     let t = TestApp::new().await;
-    let (server, _) = karakeep().await;
     let (read, ignored) = (t.feed("read").await, t.feed("ignored").await);
     let mut old = Vec::new();
     for i in 0..8 {
@@ -316,7 +316,6 @@ async fn reading_and_opening_teach_the_ranking() {
         t.entry(ignored, &format!("ignored-old-{i}"), 20).await;
     }
     let new = [t.entry(read, "read-new", 0).await, t.entry(ignored, "ignored-new", 0).await];
-    t.connect(&server.uri(), KEY).await;
 
     let report = async |id: i64, body: Value| t.call(Method::POST, &format!("/api/entries/{id}/activity"), Some(body)).await;
     for id in &old[..3] {
@@ -328,16 +327,16 @@ async fn reading_and_opening_teach_the_ranking() {
         report(*id, json!({"seconds": -100})).await;
     }
     t.update().await;
-    let acct = t.get("/api/karakeep").await["account"].clone();
-    assert_eq!((&acct["opened"], &acct["read"], &acct["engaged"]), (&json!(3), &json!(0), &json!(3)));
+    let seen = t.get("/api/highlights").await;
+    assert_eq!((&seen["opened"], &seen["read"], &seen["engaged"]), (&json!(3), &json!(0), &json!(3)));
     assert_eq!(t.highlights().await, Vec::<i64>::new(), "too little to go on");
 
     for id in &old[3..6] {
         report(*id, json!({"seconds": 10})).await;
     }
     t.update().await;
-    let acct = t.get("/api/karakeep").await["account"].clone();
-    assert_eq!((&acct["opened"], &acct["read"], &acct["matched"]), (&json!(3), &json!(3), &json!(0)));
+    let seen = t.get("/api/highlights").await;
+    assert_eq!((&seen["opened"], &seen["read"], &seen["engaged"]), (&json!(3), &json!(3), &json!(6)));
     assert_eq!(t.highlights().await, [new[0]]);
     let top = &t.get("/api/entries?highlights=true").await["entries"][0];
     assert_eq!((&top["feed_engaged"], &top["feed_seen"], &top["is_saved"]), (&json!(6), &json!(8), &json!(false)));
@@ -348,6 +347,16 @@ async fn reading_and_opening_teach_the_ranking() {
     sqlx::query("UPDATE entries SET published_at = 1, last_seen_at = 1 WHERE id = ?").bind(old[0]).execute(&t.state.db).await.unwrap();
     assert_eq!(feeds::purge_old_entries(&t.state).await.unwrap(), 1);
     t.update().await;
-    let top = &t.get("/api/entries?highlights=true").await["entries"][0];
-    assert_eq!((&top["feed_engaged"], &top["feed_seen"]), (&json!(6), &json!(8)));
+    let counts = async || {
+        let top = t.get("/api/entries?highlights=true").await["entries"][0].clone();
+        (top["feed_engaged"].clone(), top["feed_seen"].clone())
+    };
+    assert_eq!(counts().await, (json!(6), json!(8)));
+
+    // Trying Karakeep and leaving again must not lose any of it.
+    let (server, _) = karakeep().await;
+    t.connect(&server.uri(), KEY).await;
+    t.call(Method::DELETE, "/api/karakeep", None).await;
+    t.update().await;
+    assert_eq!(counts().await, (json!(6), json!(8)));
 }

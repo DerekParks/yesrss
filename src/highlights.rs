@@ -1,10 +1,16 @@
-//! Picks a few articles a day that look like the ones the user reads here or saves to Karakeep.
+//! Picks a few articles a day that look like the ones the user reads here. Karakeep bookmarks,
+//! where there are any, count as well.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
 use chrono::{DateTime, Datelike, Local};
+use serde_json::{Value, json};
 
+use crate::auth::User;
 use crate::db::{begin_write, now};
 use crate::error::AppResult;
 use crate::karakeep::{self, title_key, url_key};
@@ -31,7 +37,7 @@ const EVERY: Duration = Duration::from_secs(30 * 60);
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
-            match karakeep::account_users(&state.db).await {
+            match sqlx::query_scalar("SELECT id FROM users").fetch_all(&state.db).await {
                 Ok(users) => {
                     for user_id in users {
                         if let Err(e) = update(&state, user_id).await {
@@ -39,7 +45,7 @@ pub fn spawn(state: AppState) {
                         }
                     }
                 }
-                Err(e) => tracing::error!(error = %e, "listing Karakeep accounts failed"),
+                Err(e) => tracing::error!(error = %e, "listing users failed"),
             }
             tokio::select! {
                 _ = tokio::time::sleep(EVERY) => {}
@@ -49,7 +55,24 @@ pub fn spawn(state: AppState) {
     });
 }
 
-/// Fetches new Karakeep bookmarks and picks highlights again.
+pub fn router() -> Router<AppState> {
+    Router::new().route("/highlights", get(status))
+}
+
+/// What the ranking has to go on, as of its last run.
+async fn status(State(state): State<AppState>, user: User) -> AppResult<Json<Value>> {
+    let (opened, read, engaged): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE e.opened_at IS NOT NULL),
+                COUNT(*) FILTER (WHERE r.saved = 0 AND e.opened_at IS NULL), COUNT(*)
+         FROM entry_ranks r JOIN entries e ON e.id = r.entry_id WHERE r.engaged = 1 AND e.user_id = ?",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(json!({ "opened": opened, "read": read, "engaged": engaged, "needed": ranking::MIN_ENGAGED })))
+}
+
+/// Fetches new Karakeep bookmarks, if an account is connected, and picks highlights again.
 pub async fn update(state: &AppState, user_id: i64) -> AppResult<()> {
     if let Err(e) = karakeep::sync(state, user_id).await {
         tracing::warn!(user_id, error = %e, "Karakeep sync failed");
@@ -132,9 +155,6 @@ async fn refresh(state: &AppState, user_id: i64) -> AppResult<()> {
     choose(&mut picked, &ranks, local_day(t));
 
     let mut tx = begin_write(&state.db).await?;
-    if karakeep::account(&mut *tx, user_id).await?.is_none() {
-        return Ok(());
-    }
     sqlx::query("DELETE FROM entry_ranks WHERE entry_id IN (SELECT id FROM entries WHERE user_id = ?)")
         .bind(user_id)
         .execute(&mut *tx)

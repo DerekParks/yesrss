@@ -112,6 +112,7 @@ const S = {
   prefs: loadPrefs(),
   atproto: { enabled: false, account: null },
   karakeep: { account: null },
+  learning: { opened: 0, read: 0, engaged: 0, needed: 5 },
 };
 
 /* ---------------- api ---------------- */
@@ -347,7 +348,7 @@ function renderSidebar() {
 
   const children = [
     h('button', { class: 'btn primary subscribe', onclick: () => openSubscribe() }, icon('plus'), 'Subscribe'),
-    S.karakeep.account && navItem({ label: 'Highlights', count: t.highlights, href: '#/highlights', iconEl: icon('sparkle'), active: r.kind === 'highlights' }),
+    navItem({ label: 'Highlights', count: t.highlights, href: '#/highlights', iconEl: icon('sparkle'), active: r.kind === 'highlights' }),
     navItem({ label: 'All items', count: t.unread, href: '#/all', iconEl: icon('inbox'), active: r.kind === 'all' }),
     navItem({ label: 'Starred', count: t.starred, href: '#/starred', iconEl: icon('star'), active: r.kind === 'starred' }),
     h('div', { class: 'nav-section' }, h('span', {}, 'Subscriptions'),
@@ -744,7 +745,7 @@ function setPref(key, value) {
 // In Highlights, "the rest" is everything else in the reader.
 function canMarkRest() {
   const r = S.route;
-  if (!S.karakeep.account || r.kind === 'starred' || r.kind === 'search') return false;
+  if (S.learning.engaged < S.learning.needed || r.kind === 'starred' || r.kind === 'search') return false;
   if (r.kind === 'highlights' || r.kind === 'all') return S.tree.unread > S.tree.highlights;
   return S.entries.some((e) => e.is_highlight && !e.is_read);
 }
@@ -802,6 +803,7 @@ async function loadMore(gen = S.gen) {
   list?.after(spinner);
   try {
     const r = await api('GET', `/entries?${streamParams(S.next)}`);
+    if (S.route.kind === 'highlights' && !r.entries.length) await loadLearning();
     if (gen !== S.gen) return;
     if (!S.entries.length) S.asOf = r.as_of;
     for (const e of r.entries) {
@@ -852,12 +854,10 @@ function renderEnd() {
 
 function highlightsEmpty(showRead) {
   const acct = S.karakeep.account;
-  const settings = h('button', { class: 'btn', onclick: () => openSettings('karakeep') }, 'Karakeep settings');
-  if (!acct) return { title: 'Highlights need Karakeep', msg: 'yesrss starts from the articles you saved there and keeps learning from what you read here.', action: settings };
-  if (acct.last_error && !acct.synced_at) return { title: 'Karakeep isn’t answering', msg: acct.last_error, action: settings };
-  if (!acct.synced_at) return { title: 'Reading your bookmarks', msg: 'The first highlights appear in a minute or two.', action: null };
-  if (acct.engaged < acct.needed) {
-    return { title: 'Still learning', msg: `You’ve read or saved ${acct.engaged} article${acct.engaged === 1 ? '' : 's'} from these feeds. Highlights start at ${acct.needed}.`, action: null };
+  const { engaged, needed } = S.learning;
+  if (engaged < needed) {
+    if (acct && !acct.synced_at && !acct.last_error) return { title: 'Reading your bookmarks', msg: 'The first highlights appear in a minute or two.', action: null };
+    return { title: 'Still learning', msg: `yesrss picks up what you like from the articles you open or spend time on: ${engaged} so far, checked every half hour. Highlights start at ${needed}.`, action: null };
   }
   return S.prefs.unreadOnly
     ? { title: 'Highlights done', msg: 'Up to ten new ones a day, as articles arrive.', action: showRead }
@@ -1178,8 +1178,7 @@ function startTracking() {
 /* ---------------- sidebar navigation ---------------- */
 
 function sidebarOrder() {
-  const order = [{ kind: 'all' }, { kind: 'starred' }];
-  if (S.karakeep.account) order.unshift({ kind: 'highlights' });
+  const order = [{ kind: 'highlights' }, { kind: 'all' }, { kind: 'starred' }];
   for (const folder of S.tree.folders) {
     order.push({ kind: 'folder', id: folder.id });
     if (!S.prefs.collapsed[folder.id]) {
@@ -1442,6 +1441,8 @@ const SETTINGS = {
     return [
       h('section', {}, h('h4', {}, 'Theme'), radio('theme', [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
       h('section', {}, h('h4', {}, 'Density'), radio('density', [['compact', 'Compact'], ['normal', 'Normal'], ['comfortable', 'Comfortable']])),
+      h('section', {}, h('h4', {}, 'Highlights'),
+        h('p', {}, `Up to ten articles a day, picked by what you open and read here. So far: ${S.learning.opened.toLocaleString()} opened, ${S.learning.read.toLocaleString()} more read in yesrss. Updated every half hour.`)),
       h('section', {}, h('h4', {}, 'Default view'), radio('view', [['list', 'List'], ['expanded', 'Expanded']], loadStream)),
       h('section', {}, h('h4', {}, 'Behavior'),
         check('markOnScroll', 'In expanded view, mark items as read when scrolled past'),
@@ -1479,7 +1480,7 @@ const SETTINGS = {
       const btn = h('button', { class: 'btn primary', type: 'submit' }, icon('bookmark', 'sm'), 'Connect');
       return [h('section', {},
         h('h4', {}, 'Connect Karakeep'),
-        h('p', {}, 'yesrss compares your bookmarks and what you read here with your feeds, and highlights up to ten new articles a day. The ranking runs on this server.'),
+        h('p', {}, 'Optional. Highlights learn from what you read here; your bookmarks give them a head start. You can also save articles to Karakeep with b.'),
         h('form', {
           onsubmit: async (ev) => {
             ev.preventDefault();
@@ -1505,13 +1506,12 @@ const SETTINGS = {
       h('p', {}, acct.synced_at
         ? `${acct.saves.toLocaleString()} bookmarks, ${acct.matched.toLocaleString()} of them from articles in your feeds. Checked ${agoLong(acct.synced_at)}.`
         : 'Reading your bookmarks…'),
-      acct.synced_at && h('p', {}, `Highlights also learn from what you read here: ${acct.opened.toLocaleString()} opened, ${acct.read.toLocaleString()} more read in yesrss. Updated every half hour.`),
       acct.last_error && h('div', { class: 'error-text' }, `Last check failed: ${acct.last_error}`),
       h('button', {
         class: 'btn danger', onclick: async () => {
-          const ok = await ask({ title: 'Disconnect Karakeep?', message: 'Your bookmarks stay in Karakeep. yesrss will forget the API key and its highlights.', confirm: 'Disconnect', danger: true });
+          const ok = await ask({ title: 'Disconnect Karakeep?', message: 'Your bookmarks stay in Karakeep. yesrss will forget the API key and the bookmarks, and pick highlights only from what you read here.', confirm: 'Disconnect', danger: true });
           if (!ok) return;
-          try { await api('DELETE', '/karakeep'); await loadKarakeep(); await loadTree(); reopen(); loadStream(); } catch (e) { fail(e); }
+          try { await api('DELETE', '/karakeep'); await loadKarakeep(); await loadTree(); reopen(); awaitRanking(); loadStream(); } catch (e) { fail(e); }
         },
       }, icon('logout', 'sm'), 'Disconnect'))];
   },
@@ -1642,6 +1642,10 @@ async function loadKarakeep() {
   try { S.karakeep = await api('GET', '/karakeep'); } catch { /* keep what we had */ }
 }
 
+async function loadLearning() {
+  try { S.learning = await api('GET', '/highlights'); } catch { /* keep what we had */ }
+}
+
 async function awaitFirstSync() {
   for (let i = 0; i < 60 && S.karakeep.account && !S.karakeep.account.synced_at && !S.karakeep.account.last_error; i++) {
     await new Promise((r) => setTimeout(r, 2000));
@@ -1653,11 +1657,15 @@ async function awaitFirstSync() {
     if (tab?.textContent === 'Karakeep') tab.click();
   };
   if (S.karakeep.account.last_error) { redraw(); toast(S.karakeep.account.last_error, 'error'); return; }
-  // Ranking runs right after the sync and takes a few seconds.
-  await new Promise((r) => setTimeout(r, 8000));
-  await Promise.all([loadKarakeep(), loadTree().catch(() => {})]);
+  await awaitRanking();
   redraw();
   if (S.tree.highlights) toast(`${S.tree.highlights} highlights are ready`);
+}
+
+// The ranking runs right after a sync or a disconnect and takes a few seconds.
+async function awaitRanking() {
+  await new Promise((r) => setTimeout(r, 8000));
+  await Promise.all([loadKarakeep(), loadLearning(), loadTree().catch(() => {})]);
   if (S.route.kind === 'highlights') loadStream();
 }
 
@@ -1666,7 +1674,7 @@ async function boot() {
   const connected = location.hash === '#/connected';
   if (connected) history.replaceState(null, '', '#/all');
   renderShell();
-  await Promise.all([loadTree().catch(fail), loadAtproto(), loadKarakeep()]);
+  await Promise.all([loadTree().catch(fail), loadAtproto(), loadKarakeep(), loadLearning()]);
   await loadStream();
   if (connected) {
     openSettings('bluesky');
