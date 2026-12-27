@@ -1,0 +1,254 @@
+//! Picks a few articles a day that look like the ones the user saves to Karakeep.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, Local};
+
+use crate::db::{begin_write, now};
+use crate::error::AppResult;
+use crate::karakeep::{self, title_key, url_key};
+use crate::ranking::{self, Doc, FeedCounts, Ranked};
+use crate::state::AppState;
+
+pub const PICKS_PER_DAY: usize = 10;
+pub const PICKS_PER_FEED: usize = 2;
+/// Slow days get fewer picks. In a six-week backtest this dropped a fifth of the picks
+/// and none of the ones that were saved.
+const MIN_SCORE: f64 = -0.75;
+const DAY: i64 = 24 * 60 * 60;
+/// How long a pick stays in the list, and how long an article has to be saved
+/// before the ranking treats it as passed over.
+const WINDOW: i64 = 7 * DAY;
+const EVERY: Duration = Duration::from_secs(30 * 60);
+
+pub fn spawn(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            match karakeep::account_users(&state.db).await {
+                Ok(users) => {
+                    for user_id in users {
+                        if let Err(e) = update(&state, user_id).await {
+                            tracing::error!(user_id, error = %e, "updating highlights failed");
+                        }
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, "listing Karakeep accounts failed"),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(EVERY) => {}
+                _ = state.wake_highlights.notified() => {}
+            }
+        }
+    });
+}
+
+/// Fetches new Karakeep bookmarks and picks highlights again.
+pub async fn update(state: &AppState, user_id: i64) -> AppResult<()> {
+    if let Err(e) = karakeep::sync(state, user_id).await {
+        tracing::warn!(user_id, error = %e, "Karakeep sync failed");
+    }
+    refresh(state, user_id).await
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: i64,
+    feed_id: i64,
+    url: Option<String>,
+    title: String,
+    body: String,
+    created_at: i64,
+    published_at: i64,
+    is_read: bool,
+    day: Option<i64>,
+    pick: bool,
+}
+
+struct Candidate {
+    id: i64,
+    feed_id: i64,
+    day: i64,
+    /// Fresh when it arrived, rather than part of a new subscription's back catalogue.
+    fresh: bool,
+    recent: bool,
+    handled: bool,
+    saved: bool,
+    pick: bool,
+}
+
+fn local_day(ts: i64) -> i64 {
+    let t = DateTime::from_timestamp(ts, 0).unwrap_or_default();
+    i64::from(t.with_timezone(&Local).num_days_from_ce())
+}
+
+async fn refresh(state: &AppState, user_id: i64) -> AppResult<()> {
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT e.id, e.feed_id, e.url, e.title, COALESCE(substr(t.body, 1, 3000), '') AS body, e.created_at,
+                e.published_at, e.is_read, r.day, COALESCE(r.pick, 0) AS pick
+         FROM entries e LEFT JOIN entries_fts t ON t.rowid = e.id LEFT JOIN entry_ranks r ON r.entry_id = e.id
+         WHERE e.user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    let history: Vec<(i64, u32, u32)> = sqlx::query_as(
+        "SELECT h.feed_id, h.seen, h.saved FROM feed_history h JOIN feeds f ON f.id = h.feed_id WHERE f.user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    let history = history.into_iter().map(|(id, seen, saved)| (id, FeedCounts { seen, saved })).collect();
+    let saves: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT url_key, title_key FROM karakeep_saves WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(&state.db)
+            .await?;
+
+    let t = now();
+    let (mut picked, ranks) = tokio::task::spawn_blocking(move || rank_rows(rows, &history, saves, t))
+        .await
+        .map_err(anyhow::Error::from)?;
+    choose(&mut picked, &ranks, local_day(t));
+
+    let mut tx = begin_write(&state.db).await?;
+    if karakeep::account(&mut *tx, user_id).await?.is_none() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM entry_ranks WHERE entry_id IN (SELECT id FROM entries WHERE user_id = ?)")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    for (c, r) in picked.iter().zip(&ranks).filter(|(c, _)| c.recent || c.saved) {
+        // The entry may have been deleted while the ranking ran.
+        sqlx::query(
+            "INSERT INTO entry_ranks (entry_id, day, score, pick, saved, feed_saved, feed_seen, terms)
+             SELECT id, ?, ?, ?, ?, ?, ?, ? FROM entries WHERE id = ?",
+        )
+        .bind(c.day)
+        .bind(r.score)
+        .bind(c.pick)
+        .bind(c.saved)
+        .bind(r.feed.saved)
+        .bind(r.feed.seen)
+        .bind(r.terms.join(", "))
+        .bind(c.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+fn rank_rows(
+    rows: Vec<Row>,
+    history: &HashMap<i64, FeedCounts>,
+    saves: Vec<(String, Option<String>)>,
+    now: i64,
+) -> (Vec<Candidate>, Vec<Ranked>) {
+    let (urls, titles): (HashSet<String>, Vec<Option<String>>) = saves.into_iter().unzip();
+    let titles: HashSet<String> = titles.into_iter().flatten().collect();
+    let mut docs = Vec::with_capacity(rows.len());
+    let mut candidates = Vec::with_capacity(rows.len());
+    // Days the ranking has not covered yet keep `day` empty, so they can still be filled in.
+    let ranked_days: HashSet<i64> = rows.iter().filter_map(|r| r.day).collect();
+    for r in rows {
+        let saved = r.url.as_deref().and_then(url_key).is_some_and(|k| urls.contains(&k))
+            || title_key(&r.title).is_some_and(|k| titles.contains(&k));
+        let recent = r.created_at >= now - WINDOW;
+        let day = local_day(r.created_at);
+        candidates.push(Candidate {
+            id: r.id,
+            feed_id: r.feed_id,
+            day,
+            fresh: r.published_at >= r.created_at - WINDOW,
+            recent,
+            // Reading or saving something must not pull a replacement into the list.
+            handled: r.is_read || saved || (day < local_day(now) - 1 && ranked_days.contains(&day)),
+            saved,
+            pick: r.pick,
+        });
+        docs.push(Doc { feed_id: r.feed_id, title: r.title, body: r.body, saved, settled: !recent });
+    }
+    let ranks = ranking::rank(&docs, history).unwrap_or_default();
+    if ranks.is_empty() {
+        let none = Ranked { score: 0.0, feed: FeedCounts::default(), terms: Vec::new() };
+        for c in &mut candidates {
+            c.fresh = false;
+        }
+        return (candidates, vec![none; docs.len()]);
+    }
+    (candidates, ranks)
+}
+
+fn choose(candidates: &mut [Candidate], ranks: &[Ranked], today: i64) {
+    let mut order: Vec<usize> = (0..candidates.len())
+        .filter(|&i| {
+            let c = &candidates[i];
+            c.recent && (c.pick || (c.fresh && !c.handled && ranks[i].score >= MIN_SCORE))
+        })
+        .collect();
+    // Picks from finished days are settled; today's and yesterday's can still change.
+    let settled = |c: &Candidate| c.pick && c.day < today - 1;
+    order.sort_by(|&a, &b| {
+        settled(&candidates[b]).cmp(&settled(&candidates[a])).then(ranks[b].score.total_cmp(&ranks[a].score))
+    });
+    for c in candidates.iter_mut() {
+        c.pick = false;
+    }
+    let mut per_day: HashMap<i64, usize> = HashMap::new();
+    let mut per_feed: HashMap<(i64, i64), usize> = HashMap::new();
+    for i in order {
+        let c = &mut candidates[i];
+        let day = per_day.entry(c.day).or_default();
+        let feed = per_feed.entry((c.day, c.feed_id)).or_default();
+        if *day < PICKS_PER_DAY && *feed < PICKS_PER_FEED {
+            c.pick = true;
+            *day += 1;
+            *feed += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TODAY: i64 = 100;
+
+    fn candidate(id: i64, feed_id: i64) -> Candidate {
+        Candidate { id, feed_id, day: TODAY, fresh: true, recent: true, handled: false, saved: false, pick: false }
+    }
+
+    fn picks(c: &mut [Candidate], scores: &[f64]) -> Vec<i64> {
+        let ranks: Vec<Ranked> = scores
+            .iter()
+            .map(|&score| Ranked { score, feed: FeedCounts::default(), terms: Vec::new() })
+            .collect();
+        choose(c, &ranks, TODAY);
+        c.iter().filter(|c| c.pick).map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn caps_each_feed_and_each_day() {
+        let mut c: Vec<Candidate> = (0..5).map(|i| candidate(i, 1)).chain((5..20).map(|i| candidate(i, i))).collect();
+        let scores: Vec<f64> = (0..20).map(|i| 20.0 - f64::from(i)).collect();
+        assert_eq!(picks(&mut c, &scores), [0, 1, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn handled_articles_keep_their_slot_but_never_gain_one() {
+        let mut c: Vec<Candidate> = (0..12).map(|i| candidate(i, i)).collect();
+        c[0].handled = true;
+        c[1].handled = true;
+        c[1].pick = true;
+        let scores: Vec<f64> = (0..12).map(|i| 12.0 - f64::from(i)).collect();
+        assert_eq!(picks(&mut c, &scores), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn back_catalogue_and_poor_matches_are_never_picked() {
+        let mut c = vec![candidate(1, 1), Candidate { fresh: false, ..candidate(2, 2) }, candidate(3, 3)];
+        assert_eq!(picks(&mut c, &[0.0, 5.0, -2.0]), [1]);
+    }
+}

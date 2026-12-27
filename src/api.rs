@@ -174,8 +174,15 @@ async fn tree(State(state): State<AppState>, user: User) -> AppResult<Json<Value
             .bind(user.id)
             .fetch_one(&state.db)
             .await?;
+    let highlights: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM entry_ranks r JOIN entries e ON e.id = r.entry_id
+         WHERE r.pick = 1 AND e.is_read = 0 AND e.user_id = ?",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
     let unread: i64 = feeds.iter().map(|f| f.unread).sum();
-    Ok(Json(json!({ "folders": folders, "feeds": feeds, "unread": unread, "starred": starred })))
+    Ok(Json(json!({ "folders": folders, "feeds": feeds, "unread": unread, "starred": starred, "highlights": highlights })))
 }
 
 #[derive(Deserialize)]
@@ -186,6 +193,8 @@ struct EntryQuery {
     unread: bool,
     #[serde(default)]
     starred: bool,
+    #[serde(default)]
+    highlights: bool,
     q: Option<String>,
     cursor: Option<String>,
     limit: Option<i64>,
@@ -205,10 +214,11 @@ async fn list_entries(
         folder_id: q.folder,
         read: if q.unread { ReadFilter::Unread } else { ReadFilter::Any },
         starred: q.starred,
+        highlights: q.highlights,
         search: q.q.filter(|s| !s.trim().is_empty()),
         oldest_first: q.oldest,
         cursor: q.cursor.as_deref().and_then(Cursor::decode),
-        limit: q.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE),
+        limit: if q.highlights { MAX_PAGE } else { q.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE) },
         ..Default::default()
     };
     let (rows, next) = entries::list(&state.db, &filter).await?;
@@ -246,6 +256,11 @@ struct MarkRead {
     folder: Option<i64>,
     #[serde(default)]
     starred: bool,
+    #[serde(default)]
+    highlights: bool,
+    /// Leaves unread highlights unread.
+    #[serde(default)]
+    keep_highlights: bool,
     as_of: Option<i64>,
 }
 
@@ -257,6 +272,8 @@ async fn mark_read(State(state): State<AppState>, user: User, Json(m): Json<Mark
             feed_id: m.feed,
             folder_id: m.folder,
             starred: m.starred,
+            highlights: m.highlights,
+            keep_highlights: m.keep_highlights,
             created_before: Some(m.as_of.unwrap_or_else(now)),
             published_before: None,
         },

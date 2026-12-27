@@ -25,6 +25,8 @@ const ICONS = {
   alert: '<path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4M12 17h.01"/>',
   eyeOff: '<path d="M3 3l18 18M10.6 6.1A9.8 9.8 0 0 1 12 6c5 0 8.5 4.2 9.5 6-.5.9-1.6 2.5-3.2 3.8M6.5 7.6C4.6 8.9 3.2 10.8 2.5 12c1 1.8 4.5 6 9.5 6 1.5 0 2.9-.4 4.1-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
+  sparkle: '<path d="M12 3.5c.9 5 3.5 7.6 8.5 8.5-5 .9-7.6 3.5-8.5 8.5-.9-5-3.5-7.6-8.5-8.5 5-.9 7.6-3.5 8.5-8.5z"/>',
+  bookmark: '<path d="M6.5 4h11v16L12 15.8 6.5 20z"/>',
   trash: '<path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13"/>',
   share: '<path d="M12 4v11M7.5 8.5 12 4l4.5 4.5"/><path d="M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
@@ -95,7 +97,7 @@ function applyPrefs() {
 
 const S = {
   user: null,
-  tree: { folders: [], feeds: [], unread: 0, starred: 0 },
+  tree: { folders: [], feeds: [], unread: 0, starred: 0, highlights: 0 },
   route: { kind: 'all' },
   entries: [],
   byId: new Map(),
@@ -108,6 +110,7 @@ const S = {
   gen: 0,
   prefs: loadPrefs(),
   atproto: { enabled: false, account: null },
+  karakeep: { account: null },
 };
 
 /* ---------------- api ---------------- */
@@ -203,6 +206,7 @@ const folderById = (id) => S.tree.folders.find((f) => f.id === id);
 function parseRoute() {
   const parts = location.hash.replace(/^#\/?/, '').split('/');
   switch (parts[0]) {
+    case 'highlights': return { kind: 'highlights' };
     case 'starred': return { kind: 'starred' };
     case 'feed': return { kind: 'feed', id: Number(parts[1]) };
     case 'folder': return { kind: 'folder', id: Number(parts[1]) };
@@ -213,6 +217,7 @@ function parseRoute() {
 
 function routeHash(r) {
   switch (r.kind) {
+    case 'highlights': return '#/highlights';
     case 'starred': return '#/starred';
     case 'feed': return `#/feed/${r.id}`;
     case 'folder': return `#/folder/${r.id}`;
@@ -228,6 +233,7 @@ const go = (r) => {
 
 function routeTitle(r) {
   switch (r.kind) {
+    case 'highlights': return 'Highlights';
     case 'starred': return 'Starred';
     case 'feed': return feedById(r.id)?.title || 'Feed';
     case 'folder': return folderById(r.id)?.name || 'Folder';
@@ -340,6 +346,7 @@ function renderSidebar() {
 
   const children = [
     h('button', { class: 'btn primary subscribe', onclick: () => openSubscribe() }, icon('plus'), 'Subscribe'),
+    S.karakeep.account && navItem({ label: 'Highlights', count: t.highlights, href: '#/highlights', iconEl: icon('sparkle'), active: r.kind === 'highlights' }),
     navItem({ label: 'All items', count: t.unread, href: '#/all', iconEl: icon('inbox'), active: r.kind === 'all' }),
     navItem({ label: 'Starred', count: t.starred, href: '#/starred', iconEl: icon('star'), active: r.kind === 'starred' }),
     h('div', { class: 'nav-section' }, h('span', {}, 'Subscriptions'),
@@ -377,7 +384,7 @@ function renderSidebar() {
   if (!t.feeds.length) {
     children.push(h('div', { class: 'empty-subs' }, 'No subscriptions yet. Add one, or import an OPML file from Settings.'));
   }
-  nav.replaceChildren(...children);
+  nav.replaceChildren(...children.filter(Boolean));
   document.title = t.unread ? `(${t.unread}) yesrss` : 'yesrss';
 }
 
@@ -390,6 +397,7 @@ function adjustUnread(entry, delta) {
   const f = feedById(entry.feed_id);
   if (f) f.unread = Math.max(0, f.unread + delta);
   S.tree.unread = Math.max(0, S.tree.unread + delta);
+  if (entry.is_highlight) S.tree.highlights = Math.max(0, S.tree.highlights + delta);
   renderSidebar();
 }
 
@@ -478,13 +486,17 @@ function ask({ title, message, confirm = 'OK', danger = false, input = null }) {
 
 async function markAllRead(scope, label, count) {
   if (count > 25) {
-    const ok = await ask({ title: 'Mark all as read?', message: `Mark ${count} items in “${label}” as read?`, confirm: 'Mark as read' });
+    const message = scope.keep_highlights
+      ? `“${label}” has ${count} unread items. Mark them as read, except your highlights?`
+      : `Mark ${count} items in “${label}” as read?`;
+    const ok = await ask({ title: scope.keep_highlights ? 'Mark the rest as read?' : 'Mark all as read?', message, confirm: 'Mark as read' });
     if (!ok) return;
   }
   try {
     const sameAsView = (scope.feed && S.route.kind === 'feed' && S.route.id === scope.feed)
       || (scope.folder && S.route.kind === 'folder' && S.route.id === scope.folder)
-      || (!scope.feed && !scope.folder && !scope.starred && S.route.kind === 'all');
+      || (scope.highlights && S.route.kind === 'highlights')
+      || (!scope.feed && !scope.folder && !scope.starred && !scope.highlights && S.route.kind === 'all');
     await api('POST', '/entries/mark-read', { ...scope, as_of: sameAsView && S.asOf ? S.asOf : undefined });
     await loadTree();
     if (scope.feed && sameAsView) {
@@ -493,7 +505,9 @@ async function markAllRead(scope, label, count) {
       return;
     }
     for (const e of S.entries) {
-      const hit = (!scope.feed && !scope.folder && !scope.starred)
+      if (scope.keep_highlights && e.is_highlight) continue;
+      const hit = (!scope.feed && !scope.folder && !scope.starred && !scope.highlights)
+        || (scope.highlights && e.is_highlight)
         || (scope.feed && e.feed_id === scope.feed)
         || (scope.folder && feedById(e.feed_id)?.folder_id === scope.folder)
         || (scope.starred && e.is_starred);
@@ -668,6 +682,7 @@ function streamParams(cursor) {
   const p = new URLSearchParams();
   if (r.kind === 'feed') p.set('feed', r.id);
   if (r.kind === 'folder') p.set('folder', r.id);
+  if (r.kind === 'highlights') p.set('highlights', 'true');
   if (r.kind === 'starred') p.set('starred', 'true');
   if (r.kind === 'search') p.set('q', r.q);
   if (S.prefs.unreadOnly && r.kind !== 'starred' && r.kind !== 'search') p.set('unread', 'true');
@@ -695,7 +710,8 @@ function renderStreamHead() {
       h('div', { class: 'seg', role: 'group', 'aria-label': 'View' },
         h('button', { class: `btn icon${S.prefs.view === 'list' ? ' on' : ''}`, title: 'List view (1)', 'aria-label': 'List view', onclick: () => setPref('view', 'list') }, icon('list')),
         h('button', { class: `btn icon${S.prefs.view === 'expanded' ? ' on' : ''}`, title: 'Expanded view (2)', 'aria-label': 'Expanded view', onclick: () => setPref('view', 'expanded') }, icon('cards'))),
-      h('button', { class: 'btn icon', title: S.prefs.oldest ? 'Oldest first' : 'Newest first', 'aria-label': 'Toggle sort order', onclick: () => setPref('oldest', !S.prefs.oldest) }, icon('sort')),
+      r.kind !== 'highlights' && h('button', { class: 'btn icon', title: S.prefs.oldest ? 'Oldest first' : 'Newest first', 'aria-label': 'Toggle sort order', onclick: () => setPref('oldest', !S.prefs.oldest) }, icon('sort')),
+      canMarkRest() && h('button', { class: 'btn', title: 'Mark everything except highlights as read (Shift+E)', onclick: markRestRead }, icon('sparkle'), h('span', { class: 'label-text' }, 'Mark rest read')),
       r.kind !== 'search' && h('button', { class: 'btn', title: 'Mark all as read (Shift+A)', onclick: markViewRead }, icon('checkAll'), h('span', { class: 'label-text' }, 'Mark all read'))));
   const old = $('#stream-head');
   if (old) old.replaceWith(head); else main.prepend(head);
@@ -712,13 +728,30 @@ function setPref(key, value) {
   loadStream();
 }
 
+// In Highlights, "the rest" is everything else in the reader.
+function canMarkRest() {
+  const r = S.route;
+  if (!S.karakeep.account || r.kind === 'starred' || r.kind === 'search') return false;
+  if (r.kind === 'highlights' || r.kind === 'all') return S.tree.unread > S.tree.highlights;
+  return S.entries.some((e) => e.is_highlight && !e.is_read);
+}
+
+function markRestRead() {
+  if (!canMarkRest()) return undefined;
+  const r = S.route;
+  const keep_highlights = true;
+  if (r.kind === 'feed') return markAllRead({ feed: r.id, keep_highlights }, routeTitle(r), feedById(r.id)?.unread || 0);
+  if (r.kind === 'folder') return markAllRead({ folder: r.id, keep_highlights }, routeTitle(r), folderUnread(r.id));
+  return markAllRead({ keep_highlights }, 'All items', S.tree.unread);
+}
+
+const folderUnread = (id) => S.tree.feeds.filter((f) => f.folder_id === id).reduce((a, f) => a + f.unread, 0);
+
 function markViewRead() {
   const r = S.route;
   if (r.kind === 'feed') return markAllRead({ feed: r.id }, routeTitle(r), feedById(r.id)?.unread || 0);
-  if (r.kind === 'folder') {
-    const n = S.tree.feeds.filter((f) => f.folder_id === r.id).reduce((a, f) => a + f.unread, 0);
-    return markAllRead({ folder: r.id }, routeTitle(r), n);
-  }
+  if (r.kind === 'folder') return markAllRead({ folder: r.id }, routeTitle(r), folderUnread(r.id));
+  if (r.kind === 'highlights') return markAllRead({ highlights: true }, 'Highlights', S.tree.highlights);
   if (r.kind === 'starred') return markAllRead({ starred: true }, 'Starred', S.entries.filter((e) => !e.is_read).length);
   return markAllRead({}, 'All items', S.tree.unread);
 }
@@ -765,6 +798,7 @@ async function loadMore(gen = S.gen) {
     S.next = r.next;
     S.done = !r.next;
     if (S.done) renderEnd();
+    if (r.entries.some((e) => e.is_highlight)) renderStreamHead();
   } catch (e) {
     if (gen === S.gen) fail(e);
   } finally {
@@ -786,6 +820,7 @@ function renderEnd() {
     if (!S.prefs.unreadOnly && r.kind !== 'search' && r.kind !== 'starred') { title = 'Nothing here yet'; msg = 'Items appear after the next refresh.'; action = null; }
     const broken = r.kind === 'feed' && feedById(r.id)?.error_count > 0 && !feedById(r.id)?.last_fetched_ok;
     if (broken) { title = 'This feed isn’t loading'; msg = 'yesrss will keep retrying with backoff. Check the URL in Settings → Subscriptions.'; action = h('button', { class: 'btn', onclick: () => refreshFeed(feedById(r.id)) }, icon('refresh', 'sm'), 'Try again'); }
+    if (r.kind === 'highlights') ({ title, msg, action } = highlightsEmpty(action));
     if (!S.tree.feeds.length) {
       title = 'Welcome to yesrss';
       msg = 'Subscribe to your first feed, or import an OPML export from FreshRSS or any other reader.';
@@ -793,10 +828,24 @@ function renderEnd() {
         h('button', { class: 'btn primary', onclick: () => openSubscribe() }, icon('plus'), 'Subscribe'),
         h('button', { class: 'btn', onclick: () => openSettings('import') }, icon('upload'), 'Import OPML'));
     }
-    list.append(h('div', { class: 'empty' }, icon(r.kind === 'starred' ? 'star' : 'checkAll'), h('h3', {}, title), h('p', {}, msg), action));
+    list.append(h('div', { class: 'empty' }, icon(r.kind === 'starred' ? 'star' : r.kind === 'highlights' ? 'sparkle' : 'checkAll'), h('h3', {}, title), h('p', {}, msg), action));
   } else {
     list.append(h('div', { class: 'end-marker' }, 'You’ve reached the end.'));
   }
+}
+
+function highlightsEmpty(showRead) {
+  const acct = S.karakeep.account;
+  const settings = h('button', { class: 'btn', onclick: () => openSettings('karakeep') }, 'Karakeep settings');
+  if (!acct) return { title: 'Highlights need Karakeep', msg: 'yesrss learns what to highlight from the articles you save there.', action: settings };
+  if (acct.last_error && !acct.synced_at) return { title: 'Karakeep isn’t answering', msg: acct.last_error, action: settings };
+  if (!acct.synced_at) return { title: 'Reading your bookmarks', msg: 'The first highlights appear in a minute or two.', action: null };
+  if (acct.matched < acct.needed) {
+    return { title: 'Still learning', msg: `${acct.matched} of your bookmarks came from these feeds. Highlights start at ${acct.needed}.`, action: null };
+  }
+  return S.prefs.unreadOnly
+    ? { title: 'Highlights done', msg: 'Up to ten new ones a day, as articles arrive.', action: showRead }
+    : { title: 'No highlights this week', msg: 'New ones appear as articles arrive.', action: null };
 }
 
 const observer = new IntersectionObserver((items) => {
@@ -825,7 +874,7 @@ function fillEntry(el, e) {
   const row = h('div', { class: 'row', onclick: (ev) => { if (!ev.target.closest('.star')) toggleOpen(e.id); } },
     h('button', { class: 'star', 'aria-label': e.is_starred ? 'Unstar' : 'Star', onclick: () => toggleStar(e) }, icon('star', 'sm')),
     h('span', { class: 'src' }, feedIcon(feed), h('span', {}, feed.title)),
-    h('span', { class: 'line' }, h('b', {}, e.title), e.snippet ? h('span', { class: 'snip' }, ` — ${e.snippet}`) : null),
+    h('span', { class: 'line' }, e.is_highlight && S.route.kind !== 'highlights' && h('span', { class: 'hl', title: `Highlight. ${why(e)}` }, icon('sparkle', 'sm')), h('b', {}, e.title), e.snippet ? h('span', { class: 'snip' }, ` — ${e.snippet}`) : null),
     h('time', { datetime: new Date(e.published_at * 1000).toISOString(), title: fullTime(e.published_at) }, relTime(e.published_at)));
   el.replaceChildren(row);
   if (S.openId === e.id) {
@@ -834,6 +883,11 @@ function fillEntry(el, e) {
   } else {
     el.classList.remove('open');
   }
+}
+
+function why(e) {
+  const from = e.feed_saved ? `You saved ${e.feed_saved} of ${e.feed_seen} from ${e.feed_title}` : `Nothing saved from ${e.feed_title} yet`;
+  return e.why_terms ? `${from} · ${e.why_terms}` : from;
 }
 
 function articleEl(e, feed) {
@@ -851,7 +905,8 @@ function articleEl(e, feed) {
         h('a', { class: 'feedlink', href: `#/feed/${e.feed_id}` }, feedIcon(feed), feed.title),
         e.author && h('span', { class: 'dot' }), e.author && h('span', {}, e.author),
         h('span', { class: 'dot' }),
-        h('time', { title: fullTime(e.published_at) }, relTime(e.published_at)))),
+        h('time', { title: fullTime(e.published_at) }, relTime(e.published_at))),
+      e.is_highlight && h('div', { class: 'why' }, icon('sparkle', 'sm'), why(e))),
     enclosure,
     h('div', { class: 'content', html: e.content }),
     h('footer', {},
@@ -860,6 +915,9 @@ function articleEl(e, feed) {
       S.atproto.account && e.url && h('button', {
         class: `btn ghost${e.like_uri ? ' liked-on' : ''}`, title: 'Like on Bluesky / atproto (l)', onclick: () => toggleLike(e),
       }, icon('heart', 'sm'), e.like_uri ? 'Liked' : 'Like'),
+      S.karakeep.account && e.url && h('button', {
+        class: `btn ghost${e.is_saved ? ' on' : ''}`, title: 'Save to Karakeep (b)', disabled: e.is_saved, onclick: () => saveToKarakeep(e),
+      }, icon('bookmark', 'sm'), e.is_saved ? 'In Karakeep' : 'Save'),
       e.url && h('a', { class: 'btn ghost', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, icon('external', 'sm'), 'Open original'),
       share));
 }
@@ -934,6 +992,21 @@ async function toggleLike(e) {
   } finally {
     liking.delete(e.id);
     updateEntryEl(e);
+  }
+}
+
+async function saveToKarakeep(e) {
+  if (!S.karakeep.account) { openSettings('karakeep'); return; }
+  if (!e.url || e.is_saved) return;
+  e.is_saved = true;
+  updateEntryEl(e);
+  try {
+    await api('POST', `/entries/${e.id}/karakeep`);
+    toast('Saved to Karakeep');
+  } catch (err) {
+    e.is_saved = false;
+    updateEntryEl(e);
+    fail(err);
   }
 }
 
@@ -1022,6 +1095,7 @@ function onMainScroll() {
 
 function sidebarOrder() {
   const order = [{ kind: 'all' }, { kind: 'starred' }];
+  if (S.karakeep.account) order.unshift({ kind: 'highlights' });
   for (const folder of S.tree.folders) {
     order.push({ kind: 'folder', id: folder.id });
     if (!S.prefs.collapsed[folder.id]) {
@@ -1064,10 +1138,12 @@ const SHORTCUTS = [
   ['m', 'Mark read / unread'],
   ['v', 'Open original in a new tab'],
   ['l', 'Like on Bluesky / atproto'],
+  ['b', 'Save to Karakeep'],
+  ['Shift + E', 'Mark everything in view except highlights as read'],
   ['Shift + A', 'Mark all in view as read (in a feed, then go to the next unread one)'],
   ['Shift + J / K', 'Next / previous subscription'],
   ['Shift + N', 'Next subscription with unread items'],
-  ['g a / g s', 'Go to All items / Starred'],
+  ['g h / g a / g s', 'Go to Highlights / All items / Starred'],
   ['1 / 2', 'List view / Expanded view'],
   ['u', 'Toggle unread only'],
   ['r', 'Reload this view'],
@@ -1094,6 +1170,7 @@ function onKey(ev) {
   const cur = S.entries[S.selected];
   if (pendingG && Date.now() - pendingG < 1200) {
     pendingG = 0;
+    if (k === 'h') { go({ kind: 'highlights' }); ev.preventDefault(); return; }
     if (k === 'a') { go({ kind: 'all' }); ev.preventDefault(); return; }
     if (k === 's') { go({ kind: 'starred' }); ev.preventDefault(); return; }
   }
@@ -1108,6 +1185,8 @@ function onKey(ev) {
     m: () => cur && setRead(cur, !cur.is_read),
     v: () => cur?.url && window.open(cur.url, '_blank', 'noopener,noreferrer'),
     l: () => cur && toggleLike(cur),
+    b: () => cur && saveToKarakeep(cur),
+    E: () => markRestRead(),
     A: () => markViewRead(),
     J: () => moveSidebar(1),
     K: () => moveSidebar(-1),
@@ -1134,6 +1213,7 @@ function openSettings(tab = 'subscriptions') {
     ['import', 'Import / export'],
     ['appearance', 'Reading'],
     ['apps', 'Mobile apps'],
+    ['karakeep', 'Karakeep'],
     ['bluesky', 'Bluesky'],
     ['account', 'Account'],
   ];
@@ -1281,6 +1361,52 @@ const SETTINGS = {
     ];
   },
 
+  karakeep() {
+    const acct = S.karakeep.account;
+    const reopen = () => { document.querySelector('dialog[open]')?.close(); openSettings('karakeep'); };
+    if (!acct) {
+      const url = h('input', { class: 'input', type: 'url', placeholder: 'https://karakeep.example.com', required: true });
+      const token = h('input', { class: 'input', type: 'password', autocomplete: 'off', required: true });
+      const err = h('div', { class: 'error-text' });
+      const btn = h('button', { class: 'btn primary', type: 'submit' }, icon('bookmark', 'sm'), 'Connect');
+      return [h('section', {},
+        h('h4', {}, 'Connect Karakeep'),
+        h('p', {}, 'yesrss compares your bookmarks with your feeds and highlights up to ten new articles a day that you’re likely to save. The ranking runs on this server.'),
+        h('form', {
+          onsubmit: async (ev) => {
+            ev.preventDefault();
+            err.textContent = '';
+            btn.disabled = true;
+            try {
+              await api('POST', '/karakeep', { url: url.value, token: token.value });
+              await loadKarakeep();
+              renderSidebar();
+              reopen();
+              awaitFirstSync();
+            } catch (e) { err.textContent = e.message; btn.disabled = false; }
+          },
+        },
+        h('div', { class: 'field' }, h('label', {}, 'Address'), url),
+        h('div', { class: 'field' }, h('label', {}, 'API key'), token,
+          h('div', { class: 'hint' }, 'Create one in Karakeep under Settings → API Keys.')),
+        err, btn))];
+    }
+    return [h('section', {},
+      h('h4', {}, 'Connected'),
+      h('p', {}, h('b', {}, acct.url)),
+      h('p', {}, acct.synced_at
+        ? `${acct.saves.toLocaleString()} bookmarks, ${acct.matched.toLocaleString()} of them from articles in your feeds. Checked ${agoLong(acct.synced_at)}.`
+        : 'Reading your bookmarks…'),
+      acct.last_error && h('div', { class: 'error-text' }, `Last check failed: ${acct.last_error}`),
+      h('button', {
+        class: 'btn danger', onclick: async () => {
+          const ok = await ask({ title: 'Disconnect Karakeep?', message: 'Your bookmarks stay in Karakeep. yesrss will forget the API key and its highlights.', confirm: 'Disconnect', danger: true });
+          if (!ok) return;
+          try { await api('DELETE', '/karakeep'); await loadKarakeep(); await loadTree(); reopen(); loadStream(); } catch (e) { fail(e); }
+        },
+      }, icon('logout', 'sm'), 'Disconnect'))];
+  },
+
   bluesky() {
     if (!S.atproto.enabled) {
       return [h('section', {},
@@ -1403,12 +1529,35 @@ async function loadAtproto() {
   try { S.atproto = await api('GET', '/atproto'); } catch { S.atproto = { enabled: false, account: null }; }
 }
 
+async function loadKarakeep() {
+  try { S.karakeep = await api('GET', '/karakeep'); } catch { /* keep what we had */ }
+}
+
+async function awaitFirstSync() {
+  for (let i = 0; i < 60 && S.karakeep.account && !S.karakeep.account.synced_at && !S.karakeep.account.last_error; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    await loadKarakeep();
+  }
+  if (!S.karakeep.account) return;
+  const redraw = () => {
+    const tab = document.querySelector('dialog[open] .tab.active');
+    if (tab?.textContent === 'Karakeep') tab.click();
+  };
+  if (S.karakeep.account.last_error) { redraw(); toast(S.karakeep.account.last_error, 'error'); return; }
+  // Ranking runs right after the sync and takes a few seconds.
+  await new Promise((r) => setTimeout(r, 8000));
+  await Promise.all([loadKarakeep(), loadTree().catch(() => {})]);
+  redraw();
+  if (S.tree.highlights) toast(`${S.tree.highlights} highlights are ready`);
+  if (S.route.kind === 'highlights') loadStream();
+}
+
 let treeTimer = 0;
 async function boot() {
   const connected = location.hash === '#/connected';
   if (connected) history.replaceState(null, '', '#/all');
   renderShell();
-  await Promise.all([loadTree().catch(fail), loadAtproto()]);
+  await Promise.all([loadTree().catch(fail), loadAtproto(), loadKarakeep()]);
   await loadStream();
   if (connected) {
     openSettings('bluesky');

@@ -20,6 +20,7 @@ pub struct Inner {
     pub fetcher: Fetcher,
     pub limiter: RateLimiter,
     pub wake_scheduler: Notify,
+    pub wake_highlights: Notify,
     pub atproto: Option<Atproto>,
     pub link_rules: LinkRules,
 }
@@ -39,6 +40,7 @@ impl AppState {
             fetcher,
             limiter: RateLimiter::default(),
             wake_scheduler: Notify::new(),
+            wake_highlights: Notify::new(),
             atproto,
             link_rules,
         })))

@@ -21,6 +21,7 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-
 pub fn app(state: AppState) -> Router {
     let api = crate::api::router()
         .merge(crate::atproto::routes::api_router())
+        .merge(crate::karakeep::router())
         .nest("/greader", crate::greader::router())
         .nest("/greader.php", crate::greader::router());
     let headers: [(HeaderName, &'static str); 6] = [

@@ -14,6 +14,7 @@ const BATCH: i64 = 200;
 const PURGE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub fn spawn(state: AppState) {
+    crate::highlights::spawn(state.clone());
     tokio::spawn(run(state));
 }
 

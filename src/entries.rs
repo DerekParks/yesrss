@@ -19,6 +19,8 @@ pub struct Filter {
     pub folder_id: Option<i64>,
     pub read: ReadFilter,
     pub starred: bool,
+    /// Only highlights, best first within each day. Not paged: `cursor` does not apply.
+    pub highlights: bool,
     pub search: Option<String>,
     pub oldest_first: bool,
     pub cursor: Option<Cursor>,
@@ -64,6 +66,11 @@ pub struct EntryRow {
     pub is_read: bool,
     pub is_starred: bool,
     pub like_uri: Option<String>,
+    pub is_highlight: bool,
+    pub is_saved: bool,
+    pub feed_saved: i64,
+    pub feed_seen: i64,
+    pub why_terms: String,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -104,6 +111,9 @@ fn push_where(qb: &mut QueryBuilder<Sqlite>, f: &Filter) {
     if f.starred {
         qb.push(" AND e.is_starred = 1");
     }
+    if f.highlights {
+        qb.push(" AND r.pick = 1");
+    }
     if let Some(q) = f.search.as_deref().and_then(fts_query) {
         qb.push(" AND e.id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ")
             .push_bind(q)
@@ -135,7 +145,11 @@ fn push_where(qb: &mut QueryBuilder<Sqlite>, f: &Filter) {
             .push(")");
     }
     let dir = if f.oldest_first { "ASC" } else { "DESC" };
-    qb.push(format_args!(" ORDER BY e.published_at {dir}, e.id {dir} LIMIT "))
+    qb.push(" ORDER BY ");
+    if f.highlights {
+        qb.push("r.day DESC, r.score DESC, ");
+    }
+    qb.push(format_args!("e.published_at {dir}, e.id {dir} LIMIT "))
         .push_bind(f.limit + 1);
 }
 
@@ -153,8 +167,12 @@ pub async fn list(db: &SqlitePool, f: &Filter) -> AppResult<(Vec<EntryRow>, Opti
     let mut qb = QueryBuilder::new(
         "SELECT e.id, e.feed_id, COALESCE(f.user_title, f.title) AS feed_title, f.site_url AS feed_site_url,
                 fo.name AS folder_name, e.title, e.url, e.author, e.content, e.snippet, e.enclosure_url,
-                e.enclosure_type, e.published_at, e.created_at, e.is_read, e.is_starred, e.like_uri
-         FROM entries e JOIN feeds f ON f.id = e.feed_id LEFT JOIN folders fo ON fo.id = f.folder_id",
+                e.enclosure_type, e.published_at, e.created_at, e.is_read, e.is_starred, e.like_uri,
+                COALESCE(r.pick, 0) AS is_highlight, COALESCE(r.saved, 0) AS is_saved,
+                COALESCE(r.feed_saved, 0) AS feed_saved, COALESCE(r.feed_seen, 0) AS feed_seen,
+                COALESCE(r.terms, '') AS why_terms
+         FROM entries e JOIN feeds f ON f.id = e.feed_id LEFT JOIN folders fo ON fo.id = f.folder_id
+              LEFT JOIN entry_ranks r ON r.entry_id = e.id",
     );
     push_where(&mut qb, f);
     let rows = qb.build_query_as::<EntryRow>().fetch_all(db).await?;
@@ -163,7 +181,8 @@ pub async fn list(db: &SqlitePool, f: &Filter) -> AppResult<(Vec<EntryRow>, Opti
 
 pub async fn list_refs(db: &SqlitePool, f: &Filter) -> AppResult<(Vec<EntryRef>, Option<Cursor>)> {
     let mut qb = QueryBuilder::new(
-        "SELECT e.id, e.feed_id, e.published_at FROM entries e JOIN feeds f ON f.id = e.feed_id",
+        "SELECT e.id, e.feed_id, e.published_at FROM entries e JOIN feeds f ON f.id = e.feed_id
+              LEFT JOIN entry_ranks r ON r.entry_id = e.id",
     );
     push_where(&mut qb, f);
     let rows = qb.build_query_as::<EntryRef>().fetch_all(db).await?;
@@ -217,6 +236,8 @@ pub struct MarkScope {
     pub feed_id: Option<i64>,
     pub folder_id: Option<i64>,
     pub starred: bool,
+    pub highlights: bool,
+    pub keep_highlights: bool,
     pub created_before: Option<i64>,
     pub published_before: Option<i64>,
 }
@@ -238,6 +259,12 @@ pub async fn mark_all_read(db: &SqlitePool, user_id: i64, scope: MarkScope) -> A
     if scope.starred {
         qb.push(" AND is_starred = 1");
     }
+    if scope.highlights {
+        qb.push(" AND id IN (SELECT entry_id FROM entry_ranks WHERE pick = 1)");
+    }
+    if scope.keep_highlights {
+        qb.push(" AND id NOT IN (SELECT entry_id FROM entry_ranks WHERE pick = 1)");
+    }
     if let Some(t) = scope.created_before {
         qb.push(" AND created_at <= ").push_bind(t);
     }
@@ -246,7 +273,7 @@ pub async fn mark_all_read(db: &SqlitePool, user_id: i64, scope: MarkScope) -> A
     }
     let marked = qb.build().execute(&mut *tx).await?.rows_affected();
 
-    if let Some(cutoff) = scope.published_before.or(scope.created_before).filter(|_| !scope.starred) {
+    if let Some(cutoff) = scope.published_before.or(scope.created_before).filter(|_| !scope.starred && !scope.highlights) {
         let mut qb = QueryBuilder::new("UPDATE feeds SET read_before = MAX(COALESCE(read_before, 0), ");
         qb.push_bind(cutoff)
             .push(") WHERE last_success_at IS NULL AND user_id = ")

@@ -222,6 +222,9 @@ svg.i.sm { width: 15px; height: 15px; }
 .row .src { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--text-2); font-size: 13px; }
 .row .src span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
+.row .line .hl { color: var(--accent); margin-right: 5px; }
+.row .line .hl svg { width: 13px; height: 13px; vertical-align: -1.5px; }
+.entry.read .row .line .hl { color: var(--text-3); }
 .row .line b { color: var(--text); font-weight: 650; }
 .row time { font-size: 12.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .entry.read .row .line b { font-weight: 400; color: var(--text-2); }
@@ -246,6 +249,8 @@ svg.i.sm { width: 15px; height: 15px; }
 .article .meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; color: var(--text-3); font-size: 13px; }
 .article .meta a.feedlink { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-weight: 600; text-decoration: none; }
 .article .meta a.feedlink:hover { color: var(--accent-text); }
+.article .why { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--text-2); font-size: 13px; }
+.article .why svg { flex: none; color: var(--accent); }
 .article .meta .dot::before { content: "·"; }
 
 .content {

@@ -9,6 +9,7 @@ A small, safe, self-hosted feed reader in the spirit of Google Reader.
   FocusReader, Fluent Reader, Newsflash, … Served at both `/api/greader` and `/api/greader.php`,
   so apps pointed at FreshRSS only need the hostname changed.
 - **OPML import/export**, folders and custom titles preserved.
+- **Highlights**: up to ten articles a day picked by what you save to [Karakeep](https://karakeep.app).
 - RSS 0.9–2.0, Atom, JSON Feed, podcasts (enclosures), YouTube channels (embedded player),
   feed autodiscovery from any web page, full-text search, favicons.
 
@@ -38,6 +39,24 @@ server does not yet advertise narrower scopes. Tokens are stored in the SQLite d
 like any credential store. Likes are public: every atproto record is.
 
 Research notes and prior art: [`docs/research/atproto.md`](docs/research/atproto.md).
+
+## Highlights / Karakeep
+
+Connect Karakeep (Settings → Karakeep, with an API key from its Settings → API Keys) and yesrss adds a
+**Highlights** view (`g h`): new articles that look like the ones you save. `Shift+E` marks everything
+else as read, and `b` saves the open article to Karakeep.
+
+- Bookmarks are matched to feed items by address, or by title when it is long enough to be distinctive.
+  At least five have to match before highlights start.
+- The ranking is a small logistic regression, retrained every 30 minutes on this server. It uses how often
+  you save from each feed and the words in each article. Each highlight says why it was picked.
+- An article you haven't saved within a week of its arrival counts as passed over.
+- Each day gets at most ten highlights, at most two per feed, and fewer when little fits. They stay for
+  a week. Reading one doesn't bring in a replacement, so the list can be finished.
+
+Days follow the server's time zone; set `TZ` (for example `TZ=Europe/Berlin`) in a container. If Karakeep
+is on a private address, yesrss needs `--allow-private-networks`. The API key is stored in the SQLite
+database, so protect it like any credential store.
 
 ## Security posture
 
@@ -173,5 +192,7 @@ debug builds, so reload the browser to see changes).
 | `src/entries.rs` | Entry queries shared by both APIs |
 | `src/api.rs` | JSON API for the web UI |
 | `src/greader.rs` | Google Reader API |
+| `src/karakeep.rs` | Karakeep account, bookmark sync, saving |
+| `src/ranking.rs`, `src/highlights.rs` | Scoring articles, picking each day's highlights |
 | `src/atproto/` | atproto OAuth client, identity resolution, likes, publication discovery |
 | `static/` | Web UI |
