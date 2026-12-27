@@ -61,15 +61,21 @@ pub fn router() -> Router<AppState> {
 
 /// What the ranking has to go on, as of its last run.
 async fn status(State(state): State<AppState>, user: User) -> AppResult<Json<Value>> {
-    let (opened, read, engaged): (i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*) FILTER (WHERE e.opened_at IS NOT NULL),
-                COUNT(*) FILTER (WHERE r.saved = 0 AND e.opened_at IS NULL), COUNT(*)
+    let (opened, starred, read, engaged): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE e.opened_at IS NOT NULL), COUNT(*) FILTER (WHERE e.is_starred = 1),
+                COUNT(*) FILTER (WHERE r.saved = 0 AND e.is_starred = 0 AND e.opened_at IS NULL), COUNT(*)
          FROM entry_ranks r JOIN entries e ON e.id = r.entry_id WHERE r.engaged = 1 AND e.user_id = ?",
     )
     .bind(user.id)
     .fetch_one(&state.db)
     .await?;
-    Ok(Json(json!({ "opened": opened, "read": read, "engaged": engaged, "needed": ranking::MIN_ENGAGED })))
+    Ok(Json(json!({
+        "opened": opened,
+        "starred": starred,
+        "read": read,
+        "engaged": engaged,
+        "needed": ranking::MIN_ENGAGED,
+    })))
 }
 
 /// Fetches new Karakeep bookmarks, if an account is connected, and picks highlights again.
@@ -92,6 +98,7 @@ struct Row {
     is_read: bool,
     read_at: Option<i64>,
     opened: bool,
+    starred: bool,
     read_seconds: i64,
     chars: i64,
     day: Option<i64>,
@@ -126,7 +133,7 @@ fn spent_long_enough(seconds: i64, chars: i64) -> bool {
 async fn refresh(state: &AppState, user_id: i64) -> AppResult<()> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT e.id, e.feed_id, e.url, e.title, COALESCE(substr(t.body, 1, 3000), '') AS body, e.created_at,
-                e.published_at, e.is_read, e.read_at, e.opened_at IS NOT NULL AS opened, e.read_seconds,
+                e.published_at, e.is_read, e.read_at, e.opened_at IS NOT NULL AS opened, e.is_starred AS starred, e.read_seconds,
                 COALESCE(length(t.body), 0) AS chars, r.day, COALESCE(r.pick, 0) AS pick,
                 e.is_preview AND NOT f.paid AS locked
          FROM entries e JOIN feeds f ON f.id = e.feed_id LEFT JOIN entries_fts t ON t.rowid = e.id LEFT JOIN entry_ranks r ON r.entry_id = e.id
@@ -196,7 +203,7 @@ fn rank_rows(
     for r in rows {
         let saved = r.url.as_deref().and_then(url_key).is_some_and(|k| urls.contains(&k))
             || title_key(&r.title).is_some_and(|k| titles.contains(&k));
-        let engaged = saved || r.opened || spent_long_enough(r.read_seconds, r.chars);
+        let engaged = saved || r.starred || r.opened || spent_long_enough(r.read_seconds, r.chars);
         let recent = r.created_at >= now - WINDOW;
         let day = local_day(r.created_at);
         candidates.push(Candidate {
@@ -205,8 +212,8 @@ fn rank_rows(
             day,
             fresh: r.published_at >= r.created_at - WINDOW,
             recent,
-            // Reading or saving something must not pull a replacement into the list.
-            handled: r.is_read || saved || (day < local_day(now) - 1 && ranked_days.contains(&day)),
+            // Reading, starring or saving something must not pull a replacement into the list.
+            handled: r.is_read || saved || r.starred || (day < local_day(now) - 1 && ranked_days.contains(&day)),
             saved,
             engaged,
             pick: r.pick,

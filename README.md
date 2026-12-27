@@ -49,10 +49,11 @@ else as read. It learns from what you do in yesrss, and starts once you've read 
 - An article counts as read when you follow a link in it or play its media, or when it stays in front of you
   for half its reading time (at least 15 seconds, at most a minute). Time stops when the tab loses focus, and
   a pause of over three minutes isn't counted. Only the web UI records this; it stays in the database.
+- Starred articles count too, including ones starred in a mobile app, for as long as the star is on.
 - The ranking is a small logistic regression, retrained every 30 minutes on this server. It uses how often
   you read articles from each feed, favouring recent weeks, and the words in each article. Each highlight says why it was picked.
 - An article counts as passed over a day after it's marked as read, or a week after it arrives, unless you
-  read it.
+  read or starred it.
 - Each day gets at most ten highlights, at most two per feed, and fewer when little fits. They stay for
   a week. Reading one doesn't bring in a replacement, so the list can be finished.
 

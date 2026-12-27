@@ -307,6 +307,33 @@ async fn retention_keeps_the_counts_and_disconnecting_forgets_the_bookmarks() {
 }
 
 #[tokio::test]
+async fn stars_teach_the_ranking_until_they_are_removed() {
+    let t = TestApp::new().await;
+    let (liked, ignored) = t.library(&Bookmarks::default()).await;
+    let old: Vec<i64> = sqlx::query_scalar("SELECT id FROM entries WHERE url LIKE '%/liked-old-%' LIMIT 5")
+        .fetch_all(&t.state.db)
+        .await
+        .unwrap();
+    let star = async |id: i64, on: bool| t.call(Method::PATCH, &format!("/api/entries/{id}"), Some(json!({"is_starred": on}))).await;
+    for id in &old {
+        star(*id, true).await;
+    }
+    // Already kept, so it needs no highlight.
+    star(liked[0], true).await;
+    t.update().await;
+    let seen = t.get("/api/highlights").await;
+    assert_eq!((&seen["starred"], &seen["read"], &seen["engaged"]), (&json!(6), &json!(0), &json!(6)));
+    let picks = t.highlights().await;
+    assert!(picks.contains(&liked[1]) && picks.contains(&liked[2]) && !picks.contains(&liked[0]), "{picks:?}");
+    assert!(!picks.iter().any(|id| ignored.contains(id)), "{picks:?}");
+
+    star(old[0], false).await;
+    star(liked[0], false).await;
+    t.update().await;
+    assert_eq!(t.get("/api/highlights").await["engaged"], 4);
+}
+
+#[tokio::test]
 async fn reading_and_opening_teach_the_ranking_without_karakeep() {
     let t = TestApp::new().await;
     let (read, ignored) = (t.feed("read").await, t.feed("ignored").await);

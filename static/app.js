@@ -112,7 +112,7 @@ const S = {
   prefs: loadPrefs(),
   atproto: { enabled: false, account: null },
   karakeep: { account: null },
-  learning: { opened: 0, read: 0, engaged: 0, needed: 5 },
+  learning: { opened: 0, starred: 0, read: 0, engaged: 0, needed: 5 },
 };
 
 /* ---------------- api ---------------- */
@@ -857,7 +857,7 @@ function highlightsEmpty(showRead) {
   const { engaged, needed } = S.learning;
   if (engaged < needed) {
     if (acct && !acct.synced_at && !acct.last_error) return { title: 'Reading your bookmarks', msg: 'The first highlights appear in a minute or two.', action: null };
-    return { title: 'Still learning', msg: `yesrss picks up what you like from the articles you open or spend time on: ${engaged} so far, checked every half hour. Highlights start at ${needed}.`, action: null };
+    return { title: 'Still learning', msg: `yesrss picks up what you like from the articles you open, star or spend time on: ${engaged} so far, checked every half hour. Highlights start at ${needed}.`, action: null };
   }
   return S.prefs.unreadOnly
     ? { title: 'Highlights done', msg: 'Up to ten new ones a day, as articles arrive.', action: showRead }
@@ -1442,7 +1442,7 @@ const SETTINGS = {
       h('section', {}, h('h4', {}, 'Theme'), radio('theme', [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
       h('section', {}, h('h4', {}, 'Density'), radio('density', [['compact', 'Compact'], ['normal', 'Normal'], ['comfortable', 'Comfortable']])),
       h('section', {}, h('h4', {}, 'Highlights'),
-        h('p', {}, `Up to ten articles a day, picked by what you open and read here. So far: ${S.learning.opened.toLocaleString()} opened, ${S.learning.read.toLocaleString()} more read in yesrss. Updated every half hour.`)),
+        h('p', {}, `Up to ten articles a day, picked by what you open, star and read here. So far: ${S.learning.opened.toLocaleString()} opened, ${S.learning.starred.toLocaleString()} starred, ${S.learning.read.toLocaleString()} more read in yesrss. Updated every half hour.`)),
       h('section', {}, h('h4', {}, 'Default view'), radio('view', [['list', 'List'], ['expanded', 'Expanded']], loadStream)),
       h('section', {}, h('h4', {}, 'Behavior'),
         check('markOnScroll', 'In expanded view, mark items as read when scrolled past'),

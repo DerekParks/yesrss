@@ -41,7 +41,7 @@ pub struct Doc {
     pub feed_id: i64,
     pub title: String,
     pub body: String,
-    /// The user read, opened or saved it.
+    /// The user read, opened, starred or saved it.
     pub engaged: bool,
     /// Counts as passed over if the user did not engage with it.
     pub settled: bool,
