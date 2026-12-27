@@ -70,20 +70,29 @@ fn embed_src(value: &str, base: Option<&Url>) -> Option<String> {
     Some(url.into())
 }
 
+/// Splits candidates as the HTML spec does: a URL runs to the next whitespace, so it may contain commas
+/// (Substack's do), and only its descriptor ends at one.
 fn clean_srcset(value: &str, base: Option<&Url>) -> Option<String> {
-    let parts: Vec<String> = value
-        .split(',')
-        .filter_map(|candidate| {
-            let mut it = candidate.split_whitespace();
-            let url = absolute_http(it.next()?, base)?;
-            let descriptor: Vec<&str> = it.collect();
-            Some(if descriptor.is_empty() {
-                url.to_string()
-            } else {
-                format!("{url} {}", descriptor.join(" "))
-            })
-        })
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let (raw, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        let descriptor = if raw.ends_with(',') {
+            rest = after;
+            ""
+        } else {
+            let (descriptor, next) = after.split_once(',').unwrap_or((after, ""));
+            rest = next;
+            descriptor
+        };
+        if let Some(url) = absolute_http(raw.trim_end_matches(','), base) {
+            parts.push(collapse_whitespace(&format!("{url} {descriptor}")));
+        }
+    }
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
@@ -186,6 +195,18 @@ mod tests {
         assert!(out.contains("https://blog.example.com/posts/a.png 1x"), "{out}");
         assert!(out.contains("https://cdn.example.com/b.png 3x"), "{out}");
         assert!(!out.contains("javascript"), "{out}");
+    }
+
+    #[test]
+    fn srcset_urls_may_contain_commas() {
+        let out = clean_html(
+            r#"<img srcset="https://cdn.example.com/$s_!x!,w_424,c_limit/a.png 424w, https://cdn.example.com/w_848,c_limit/a.png 848w,b.png, c.png 2x">"#,
+            Some(&base()),
+            &LinkRules::default(),
+        );
+        let want = "https://cdn.example.com/$s_!x!,w_424,c_limit/a.png 424w, https://cdn.example.com/w_848,c_limit/a.png 848w, \
+                    https://blog.example.com/posts/b.png, https://blog.example.com/posts/c.png 2x";
+        assert!(out.contains(want), "{out}");
     }
 
     #[test]
