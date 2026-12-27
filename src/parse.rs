@@ -33,6 +33,8 @@ pub struct NewEntry {
     pub enclosure_type: Option<String>,
     pub published_at: i64,
     pub content_hash: String,
+    /// Cut off for people who don't subscribe.
+    pub is_preview: bool,
 }
 
 pub fn parse_feed(body: &[u8], source: &Url, now: i64, links: &LinkRules) -> anyhow::Result<ParsedFeed> {
@@ -40,12 +42,14 @@ pub fn parse_feed(body: &[u8], source: &Url, now: i64, links: &LinkRules) -> any
         .base_uri(Some(source.as_str()))
         .build()
         .parse(body)?;
-    Ok(convert_feed(feed, source, now, &Context { links, orig_links: orig_links(body) }))
+    let substack = feed.generator.as_ref().is_some_and(|g| g.content.trim().eq_ignore_ascii_case("substack"));
+    Ok(convert_feed(feed, source, now, &Context { links, orig_links: orig_links(body), substack }))
 }
 
 struct Context<'a> {
     links: &'a LinkRules,
     orig_links: HashMap<String, String>,
+    substack: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +209,7 @@ fn convert_entry(e: Entry, source: &Url, now: i64, cx: &Context) -> NewEntry {
     }
 
     let content = clean_html(&raw_html, Some(base), cx.links);
+    let is_preview = cx.substack && ends_with_read_more(&content);
     let text = html_to_text(&content);
     let title = e
         .title
@@ -274,7 +279,17 @@ fn convert_entry(e: Entry, source: &Url, now: i64, cx: &Context) -> NewEntry {
         enclosure_type,
         published_at,
         content_hash,
+        is_preview,
     }
+}
+
+/// Substack ends a post it has cut off with a paragraph holding only a "Read more" link.
+fn ends_with_read_more(html: &str) -> bool {
+    ["</p>", "</a>", "Read more"]
+        .iter()
+        .try_fold(html.trim_end(), |rest, end| Some(rest.strip_suffix(end)?.trim_end()))
+        .and_then(|rest| rest.rsplit_once("<a "))
+        .is_some_and(|(before, tag)| tag.find('>') == Some(tag.len() - 1) && before.trim_end().ends_with("<p>"))
 }
 
 #[cfg(test)]
@@ -311,6 +326,22 @@ mod tests {
         assert_eq!(e.enclosure_type.as_deref(), Some("audio/mpeg"));
         assert_eq!(e.published_at, 1_749_528_000);
         assert_eq!(f.entries[1].published_at, NOW);
+    }
+
+    #[test]
+    fn finds_substack_previews() {
+        let feed = |generator: &str, html: &str| {
+            let xml = format!(
+                r#"<rss version="2.0"><channel><title>T</title><generator>{generator}</generator>
+<item><title>A</title><link>https://a.example/p/a</link><guid>1</guid><description><![CDATA[{html}]]></description></item></channel></rss>"#
+            );
+            parse_feed(xml.as_bytes(), &src(), NOW, &LinkRules::default()).unwrap().entries[0].is_preview
+        };
+        let cut = "<p>Intro</p>\n      <p>\n          <a href=\"https://a.example/p/a\">\n              Read more\n          </a>\n      </p>\n   ";
+        assert!(feed("Substack", cut));
+        assert!(!feed("WordPress", cut));
+        assert!(!feed("Substack", "<p>All of it</p>"));
+        assert!(!feed("Substack", r#"<p>All of it. <a href="https://b.example">Read more</a></p>"#));
     }
 
     #[test]

@@ -187,6 +187,13 @@ pub async fn store_entries(
     read_before: Option<i64>,
 ) -> AppResult<usize> {
     let mut tx = begin_write(db).await?;
+    let skip_previews: bool = sqlx::query_scalar(
+        "SELECT u.skip_previews AND NOT f.paid FROM feeds f JOIN users u ON u.id = f.user_id WHERE f.id = ?",
+    )
+    .bind(feed_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
     let mut added = 0;
     for e in entries {
         let existing: Option<(i64, String)> =
@@ -197,12 +204,12 @@ pub async fn store_entries(
                 .await?;
         match existing {
             None => {
-                let backfilled_read = read_before.is_some_and(|t| e.published_at <= t);
+                let arrives_read = read_before.is_some_and(|t| e.published_at <= t) || (skip_previews && e.is_preview);
                 let id: i64 = sqlx::query_scalar(
                     "INSERT INTO entries (feed_id, user_id, guid, url, title, author, content, snippet,
                          enclosure_url, enclosure_type, content_hash, published_at, created_at, last_seen_at,
-                         is_read, read_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                         is_read, read_at, is_preview)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                 )
                 .bind(feed_id)
                 .bind(user_id)
@@ -218,8 +225,9 @@ pub async fn store_entries(
                 .bind(e.published_at)
                 .bind(seen_at)
                 .bind(seen_at)
-                .bind(backfilled_read)
-                .bind(backfilled_read.then_some(seen_at))
+                .bind(arrives_read)
+                .bind(arrives_read.then_some(seen_at))
+                .bind(e.is_preview)
                 .fetch_one(&mut *tx)
                 .await?;
                 sqlx::query("INSERT INTO entries_fts (rowid, title, body) VALUES (?, ?, ?)")
@@ -233,7 +241,8 @@ pub async fn store_entries(
             Some((id, hash)) if hash != e.content_hash => {
                 sqlx::query(
                     "UPDATE entries SET url = ?, title = ?, author = ?, content = ?, snippet = ?,
-                         enclosure_url = ?, enclosure_type = ?, content_hash = ?, last_seen_at = ?
+                         enclosure_url = ?, enclosure_type = ?, content_hash = ?, last_seen_at = ?,
+                         is_preview = ?
                      WHERE id = ?",
                 )
                 .bind(&e.url)
@@ -245,6 +254,7 @@ pub async fn store_entries(
                 .bind(&e.enclosure_type)
                 .bind(&e.content_hash)
                 .bind(seen_at)
+                .bind(e.is_preview)
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;

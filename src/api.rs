@@ -32,6 +32,7 @@ pub fn router() -> Router<AppState> {
         .route("/entries", get(list_entries))
         .route("/entries/mark-read", post(mark_read))
         .route("/entries/{id}", patch(update_entry))
+        .route("/skip-previews", post(skip_previews))
         .route("/discover", post(discover))
         .route("/feeds", post(add_feed))
         .route("/feeds/{id}", patch(update_feed).delete(delete_feed))
@@ -145,6 +146,8 @@ struct FeedInfo {
     last_fetched_at: Option<i64>,
     last_fetched_ok: bool,
     has_icon: bool,
+    paid: bool,
+    has_previews: bool,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -158,7 +161,8 @@ async fn tree(State(state): State<AppState>, user: User) -> AppResult<Json<Value
         "SELECT f.id, f.folder_id, COALESCE(f.user_title, f.title) AS title, f.url, f.site_url,
                 (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.is_read = 0) AS unread,
                 f.error_count, f.last_error, f.last_fetched_at, f.last_success_at IS NOT NULL AS last_fetched_ok,
-                EXISTS (SELECT 1 FROM favicons i WHERE i.feed_id = f.id AND i.data IS NOT NULL) AS has_icon
+                EXISTS (SELECT 1 FROM favicons i WHERE i.feed_id = f.id AND i.data IS NOT NULL) AS has_icon,
+                f.paid, EXISTS (SELECT 1 FROM entries e WHERE e.feed_id = f.id AND e.is_preview = 1) AS has_previews
          FROM feeds f WHERE f.user_id = ? ORDER BY title COLLATE NOCASE",
     )
     .bind(user.id)
@@ -175,14 +179,20 @@ async fn tree(State(state): State<AppState>, user: User) -> AppResult<Json<Value
             .fetch_one(&state.db)
             .await?;
     let highlights: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM entry_ranks r JOIN entries e ON e.id = r.entry_id
-         WHERE r.pick = 1 AND e.is_read = 0 AND e.user_id = ?",
+        "SELECT COUNT(*) FROM highlights h JOIN entries e ON e.id = h.entry_id WHERE e.is_read = 0 AND e.user_id = ?",
     )
     .bind(user.id)
     .fetch_one(&state.db)
     .await?;
+    let skip_previews: bool = sqlx::query_scalar("SELECT skip_previews FROM users WHERE id = ?")
+        .bind(user.id)
+        .fetch_one(&state.db)
+        .await?;
     let unread: i64 = feeds.iter().map(|f| f.unread).sum();
-    Ok(Json(json!({ "folders": folders, "feeds": feeds, "unread": unread, "starred": starred, "highlights": highlights })))
+    Ok(Json(json!({
+        "folders": folders, "feeds": feeds, "unread": unread, "starred": starred, "highlights": highlights,
+        "skip_previews": skip_previews,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -325,6 +335,7 @@ struct FeedPatch {
     #[serde(default, with = "double_option")]
     folder_id: Option<Option<i64>>,
     url: Option<String>,
+    paid: Option<bool>,
 }
 
 mod double_option {
@@ -369,7 +380,21 @@ async fn update_feed(
         .await?;
         state.wake_scheduler.notify_one();
     }
+    if let Some(paid) = p.paid {
+        sqlx::query("UPDATE feeds SET paid = ? WHERE id = ?").bind(paid).bind(id).execute(&state.db).await?;
+        state.wake_highlights.notify_one();
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SkipPreviews {
+    skip: bool,
+}
+
+async fn skip_previews(State(state): State<AppState>, user: User, Json(p): Json<SkipPreviews>) -> AppResult<Json<Value>> {
+    let marked = entries::set_skip_previews(&state.db, user.id, p.skip).await?;
+    Ok(Json(json!({ "marked": marked })))
 }
 
 async fn delete_feed(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> AppResult<StatusCode> {

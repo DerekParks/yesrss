@@ -63,6 +63,7 @@ struct Row {
     is_read: bool,
     day: Option<i64>,
     pick: bool,
+    locked: bool,
 }
 
 struct Candidate {
@@ -75,6 +76,8 @@ struct Candidate {
     handled: bool,
     saved: bool,
     pick: bool,
+    /// A preview from a feed the user doesn't pay for.
+    locked: bool,
 }
 
 fn local_day(ts: i64) -> i64 {
@@ -85,8 +88,9 @@ fn local_day(ts: i64) -> i64 {
 async fn refresh(state: &AppState, user_id: i64) -> AppResult<()> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT e.id, e.feed_id, e.url, e.title, COALESCE(substr(t.body, 1, 3000), '') AS body, e.created_at,
-                e.published_at, e.is_read, r.day, COALESCE(r.pick, 0) AS pick
-         FROM entries e LEFT JOIN entries_fts t ON t.rowid = e.id LEFT JOIN entry_ranks r ON r.entry_id = e.id
+                e.published_at, e.is_read, r.day, COALESCE(r.pick, 0) AS pick,
+                e.is_preview AND NOT f.paid AS locked
+         FROM entries e JOIN feeds f ON f.id = e.feed_id LEFT JOIN entries_fts t ON t.rowid = e.id LEFT JOIN entry_ranks r ON r.entry_id = e.id
          WHERE e.user_id = ?",
     )
     .bind(user_id)
@@ -167,6 +171,7 @@ fn rank_rows(
             handled: r.is_read || saved || (day < local_day(now) - 1 && ranked_days.contains(&day)),
             saved,
             pick: r.pick,
+            locked: r.locked,
         });
         docs.push(Doc { feed_id: r.feed_id, title: r.title, body: r.body, saved, settled: !recent });
     }
@@ -182,14 +187,17 @@ fn rank_rows(
 }
 
 fn choose(candidates: &mut [Candidate], ranks: &[Ranked], today: i64) {
+    // Picks from finished days are settled; today's and yesterday's can still change.
+    let settled = |c: &Candidate| c.pick && c.day < today - 1;
+    // Settled picks that are locked stay, hidden by the `highlights` view, in case the feed is paid for later.
     let mut order: Vec<usize> = (0..candidates.len())
         .filter(|&i| {
             let c = &candidates[i];
-            c.recent && (c.pick || (c.fresh && !c.handled && ranks[i].score >= MIN_SCORE))
+            c.recent
+                && (!c.locked || settled(c))
+                && (c.pick || (c.fresh && !c.handled && ranks[i].score >= MIN_SCORE))
         })
         .collect();
-    // Picks from finished days are settled; today's and yesterday's can still change.
-    let settled = |c: &Candidate| c.pick && c.day < today - 1;
     order.sort_by(|&a, &b| {
         settled(&candidates[b]).cmp(&settled(&candidates[a])).then(ranks[b].score.total_cmp(&ranks[a].score))
     });
@@ -217,7 +225,7 @@ mod tests {
     const TODAY: i64 = 100;
 
     fn candidate(id: i64, feed_id: i64) -> Candidate {
-        Candidate { id, feed_id, day: TODAY, fresh: true, recent: true, handled: false, saved: false, pick: false }
+        Candidate { id, feed_id, day: TODAY, fresh: true, recent: true, handled: false, saved: false, pick: false, locked: false }
     }
 
     fn picks(c: &mut [Candidate], scores: &[f64]) -> Vec<i64> {
@@ -244,6 +252,16 @@ mod tests {
         c[1].pick = true;
         let scores: Vec<f64> = (0..12).map(|i| 12.0 - f64::from(i)).collect();
         assert_eq!(picks(&mut c, &scores), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn locked_previews_make_room_for_something_readable() {
+        let mut c: Vec<Candidate> = (0..12).map(|i| candidate(i, i)).collect();
+        c[0].locked = true;
+        c[1].locked = true;
+        c[1].pick = true;
+        let scores: Vec<f64> = (0..12).map(|i| 12.0 - f64::from(i)).collect();
+        assert_eq!(picks(&mut c, &scores), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]

@@ -26,6 +26,7 @@ const ICONS = {
   eyeOff: '<path d="M3 3l18 18M10.6 6.1A9.8 9.8 0 0 1 12 6c5 0 8.5 4.2 9.5 6-.5.9-1.6 2.5-3.2 3.8M6.5 7.6C4.6 8.9 3.2 10.8 2.5 12c1 1.8 4.5 6 9.5 6 1.5 0 2.9-.4 4.1-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
   sparkle: '<path d="M12 3.5c.9 5 3.5 7.6 8.5 8.5-5 .9-7.6 3.5-8.5 8.5-.9-5-3.5-7.6-8.5-8.5 5-.9 7.6-3.5 8.5-8.5z"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   bookmark: '<path d="M6.5 4h11v16L12 15.8 6.5 20z"/>',
   trash: '<path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13"/>',
   share: '<path d="M12 4v11M7.5 8.5 12 4l4.5 4.5"/><path d="M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6"/>',
@@ -436,6 +437,7 @@ function feedMenu(anchor, f) {
     { label: 'Refresh now', icon: 'refresh', action: () => refreshFeed(f) },
     { label: 'Rename…', icon: 'edit', action: () => renameFeed(f) },
     { label: 'Move to folder…', icon: 'folder', action: () => moveFeed(f) },
+    (f.has_previews || f.paid) && { label: f.paid ? 'I no longer pay for this' : 'I pay for this', icon: 'lock', action: () => setPaid(f, !f.paid) },
     f.site_url && { label: 'Open website', icon: 'external', action: () => window.open(f.site_url, '_blank', 'noopener,noreferrer') },
     '-',
     { label: 'Unsubscribe', icon: 'trash', danger: true, action: () => unsubscribe(f) },
@@ -545,6 +547,16 @@ async function renameFeed(f) {
   const title = await ask({ title: 'Rename subscription', confirm: 'Rename', input: { value: f.title } });
   if (title == null) return;
   try { await api('PATCH', `/feeds/${f.id}`, { title }); await loadTree(); renderStreamHead(); } catch (e) { fail(e); }
+}
+
+async function setPaid(f, paid) {
+  try {
+    await api('PATCH', `/feeds/${f.id}`, { paid });
+    await loadTree();
+    if (S.route.kind === 'highlights' && !S.openId) loadStream();
+    else S.entries.filter((e) => e.feed_id === f.id).forEach(updateEntryEl);
+    toast(paid ? `${f.title} is marked as paid` : `${f.title} is no longer marked as paid`);
+  } catch (e) { fail(e); }
 }
 
 function folderSelect(current, { allowNew = true } = {}) {
@@ -874,7 +886,7 @@ function fillEntry(el, e) {
   const row = h('div', { class: 'row', onclick: (ev) => { if (!ev.target.closest('.star')) toggleOpen(e.id); } },
     h('button', { class: 'star', 'aria-label': e.is_starred ? 'Unstar' : 'Star', onclick: () => toggleStar(e) }, icon('star', 'sm')),
     h('span', { class: 'src' }, feedIcon(feed), h('span', {}, feed.title)),
-    h('span', { class: 'line' }, e.is_highlight && S.route.kind !== 'highlights' && h('span', { class: 'hl', title: `Highlight. ${why(e)}` }, icon('sparkle', 'sm')), h('b', {}, e.title), e.snippet ? h('span', { class: 'snip' }, ` — ${e.snippet}`) : null),
+    h('span', { class: 'line' }, e.is_highlight && S.route.kind !== 'highlights' && h('span', { class: 'hl', title: `Highlight. ${why(e)}` }, icon('sparkle', 'sm')), e.is_preview && !feed.paid && h('span', { class: 'locked', title: 'Preview only' }, icon('lock', 'sm')), h('b', {}, e.title), e.snippet ? h('span', { class: 'snip' }, ` — ${e.snippet}`) : null),
     h('time', { datetime: new Date(e.published_at * 1000).toISOString(), title: fullTime(e.published_at) }, relTime(e.published_at)));
   el.replaceChildren(row);
   if (S.openId === e.id) {
@@ -890,7 +902,10 @@ function why(e) {
   return e.why_terms ? `${from} · ${e.why_terms}` : from;
 }
 
+const words = (html) => new DOMParser().parseFromString(html, 'text/html').body.textContent.split(/\s+/).filter(Boolean).length;
+
 function articleEl(e, feed) {
+  const count = words(e.content);
   const enclosure = e.enclosure_url && h('div', { class: 'enclosure' },
     e.enclosure_type?.startsWith('audio/') ? h('audio', { controls: true, preload: 'none', src: e.enclosure_url })
       : e.enclosure_type?.startsWith('video/') ? h('video', { controls: true, preload: 'none', src: e.enclosure_url })
@@ -905,7 +920,11 @@ function articleEl(e, feed) {
         h('a', { class: 'feedlink', href: `#/feed/${e.feed_id}` }, feedIcon(feed), feed.title),
         e.author && h('span', { class: 'dot' }), e.author && h('span', {}, e.author),
         h('span', { class: 'dot' }),
-        h('time', { title: fullTime(e.published_at) }, relTime(e.published_at))),
+        h('time', { title: fullTime(e.published_at) }, relTime(e.published_at)),
+        count > 0 && h('span', { class: 'dot' }), count > 0 && h('span', {}, `${count.toLocaleString()} word${count === 1 ? '' : 's'}`)),
+      e.is_preview && h('div', { class: 'why' }, icon('lock', 'sm'),
+        feed.paid ? 'Preview. Open the original for the rest.' : 'Preview. The rest is for subscribers.',
+        !feed.paid && h('button', { class: 'linkish', onclick: async (ev) => { const b = ev.currentTarget; await setPaid(feed, true); b.remove(); } }, 'I pay for this')),
       e.is_highlight && h('div', { class: 'why' }, icon('sparkle', 'sm'), why(e))),
     enclosure,
     h('div', { class: 'content', html: e.content }),
@@ -1229,6 +1248,29 @@ function openSettings(tab = 'subscriptions') {
   show(tab);
 }
 
+// Substack is the only source that marks its previews.
+function previewSettings() {
+  const feeds = S.tree.feeds.filter((f) => f.has_previews || f.paid);
+  if (!feeds.length) return null;
+  return h('section', {}, h('h4', {}, 'Paid posts'),
+    h('p', {}, 'Some Substack posts are cut off for people who don’t subscribe. Tick the ones you pay for. Previews from the others are never highlighted.'),
+    h('label', { class: 'check-row' },
+      h('input', {
+        type: 'checkbox', checked: S.tree.skip_previews, onchange: async (ev) => {
+          const box = ev.target;
+          try {
+            const r = await api('POST', '/skip-previews', { skip: box.checked });
+            await loadTree();
+            loadStream();
+            if (r.marked) toast(`${r.marked} preview${r.marked === 1 ? '' : 's'} marked as read`);
+          } catch (e) { box.checked = !box.checked; fail(e); }
+        },
+      }), 'Mark previews from feeds I don’t pay for as read'),
+    h('div', { class: 'paid-list' }, feeds.map((f) => h('label', { class: 'check-row' },
+      h('input', { type: 'checkbox', checked: f.paid, onchange: async (ev) => { const box = ev.target; await setPaid(f, box.checked); box.checked = !!feedById(f.id)?.paid; } }),
+      feedIcon(f), h('span', {}, f.title)))));
+}
+
 const SETTINGS = {
   subscriptions() {
     const table = h('table', { class: 'subs-table' });
@@ -1340,9 +1382,10 @@ const SETTINGS = {
         check('markOnScroll', 'In expanded view, mark items as read when scrolled past'),
         check('unreadOnly', 'Show only unread items', loadStream),
         check('oldest', 'Show oldest items first', loadStream)),
+      previewSettings(),
       h('section', {}, h('h4', {}, 'Keyboard'), h('p', {}, 'Press ? anywhere to see shortcuts.'),
         h('button', { class: 'btn', onclick: showHelp }, icon('keyboard', 'sm'), 'Show shortcuts')),
-    ];
+    ].filter(Boolean);
   },
 
   apps() {

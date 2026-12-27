@@ -58,6 +58,12 @@ Days follow the server's time zone; set `TZ` (for example `TZ=Europe/Berlin`) in
 is on a private address, yesrss needs `--allow-private-networks`. The API key is stored in the SQLite
 database, so protect it like any credential store.
 
+### Paid posts
+
+Substack cuts off posts for people who don't subscribe. yesrss marks those with a lock and never highlights
+them, unless you tick the feed under Settings → Reading → Paid posts (or choose "I pay for this" in its menu).
+The same place has an option to mark previews from all other feeds as read when they arrive.
+
 ## Security posture
 
 Feed content is hostile input, and a feed reader is a server that fetches URLs on request. yesrss treats

@@ -15,6 +15,7 @@ fn entry(feed: i64, round: usize, i: usize) -> NewEntry {
         enclosure_type: None,
         published_at: 1_700_000_000 + i as i64,
         content_hash: format!("{round}"),
+        is_preview: false,
     }
 }
 

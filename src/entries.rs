@@ -66,6 +66,7 @@ pub struct EntryRow {
     pub is_read: bool,
     pub is_starred: bool,
     pub like_uri: Option<String>,
+    pub is_preview: bool,
     pub is_highlight: bool,
     pub is_saved: bool,
     pub feed_saved: i64,
@@ -112,7 +113,7 @@ fn push_where(qb: &mut QueryBuilder<Sqlite>, f: &Filter) {
         qb.push(" AND e.is_starred = 1");
     }
     if f.highlights {
-        qb.push(" AND r.pick = 1");
+        qb.push(" AND e.id IN (SELECT entry_id FROM highlights)");
     }
     if let Some(q) = f.search.as_deref().and_then(fts_query) {
         qb.push(" AND e.id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ")
@@ -168,7 +169,8 @@ pub async fn list(db: &SqlitePool, f: &Filter) -> AppResult<(Vec<EntryRow>, Opti
         "SELECT e.id, e.feed_id, COALESCE(f.user_title, f.title) AS feed_title, f.site_url AS feed_site_url,
                 fo.name AS folder_name, e.title, e.url, e.author, e.content, e.snippet, e.enclosure_url,
                 e.enclosure_type, e.published_at, e.created_at, e.is_read, e.is_starred, e.like_uri,
-                COALESCE(r.pick, 0) AS is_highlight, COALESCE(r.saved, 0) AS is_saved,
+                e.is_preview,
+                e.id IN (SELECT entry_id FROM highlights) AS is_highlight, COALESCE(r.saved, 0) AS is_saved,
                 COALESCE(r.feed_saved, 0) AS feed_saved, COALESCE(r.feed_seen, 0) AS feed_seen,
                 COALESCE(r.terms, '') AS why_terms
          FROM entries e JOIN feeds f ON f.id = e.feed_id LEFT JOIN folders fo ON fo.id = f.folder_id
@@ -260,10 +262,10 @@ pub async fn mark_all_read(db: &SqlitePool, user_id: i64, scope: MarkScope) -> A
         qb.push(" AND is_starred = 1");
     }
     if scope.highlights {
-        qb.push(" AND id IN (SELECT entry_id FROM entry_ranks WHERE pick = 1)");
+        qb.push(" AND id IN (SELECT entry_id FROM highlights)");
     }
     if scope.keep_highlights {
-        qb.push(" AND id NOT IN (SELECT entry_id FROM entry_ranks WHERE pick = 1)");
+        qb.push(" AND id NOT IN (SELECT entry_id FROM highlights)");
     }
     if let Some(t) = scope.created_before {
         qb.push(" AND created_at <= ").push_bind(t);
@@ -285,6 +287,30 @@ pub async fn mark_all_read(db: &SqlitePool, user_id: i64, scope: MarkScope) -> A
             qb.push(" AND folder_id = ").push_bind(id);
         }
         qb.build().execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(marked)
+}
+
+/// Turns skipping previews from feeds the user doesn't pay for on or off. Turning it on also marks the unread ones read.
+pub async fn set_skip_previews(db: &SqlitePool, user_id: i64, skip: bool) -> AppResult<u64> {
+    let mut tx = begin_write(db).await?;
+    sqlx::query("UPDATE users SET skip_previews = ? WHERE id = ?")
+        .bind(skip)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let mut marked = 0;
+    if skip {
+        marked = sqlx::query(
+            "UPDATE entries SET is_read = 1, read_at = ? WHERE user_id = ? AND is_read = 0 AND is_preview = 1
+             AND feed_id IN (SELECT id FROM feeds WHERE paid = 0)",
+        )
+        .bind(now())
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     }
     tx.commit().await?;
     Ok(marked)

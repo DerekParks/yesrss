@@ -217,6 +217,41 @@ async fn highlights_follow_saves_and_can_be_finished() {
 }
 
 #[tokio::test]
+async fn previews_need_a_paid_feed() {
+    let t = TestApp::new().await;
+    let (server, bookmarks) = karakeep().await;
+    let (liked, _) = t.library(&bookmarks).await;
+    sqlx::query("UPDATE entries SET is_preview = 1 WHERE id IN (?, ?)")
+        .bind(liked[0])
+        .bind(liked[1])
+        .execute(&t.state.db)
+        .await
+        .unwrap();
+    t.connect(&server.uri(), KEY).await;
+    t.update().await;
+    assert_eq!(t.highlights().await, [liked[2]]);
+
+    let feed = t.get("/api/entries").await["entries"].as_array().unwrap().iter().find(|e| e["id"] == liked[0]).unwrap()["feed_id"].clone();
+    let paid = |on: bool| t.call(Method::PATCH, "/api/feeds/1", Some(json!({"paid": on})));
+    assert_eq!(feed, 1);
+    paid(true).await;
+    t.update().await;
+    assert_eq!(t.highlights().await.len(), 2);
+    let unread = |v: Value| v["unread"].as_i64().unwrap();
+    let before = unread(t.get("/api/tree").await);
+    let (_, r) = t.call(Method::POST, "/api/skip-previews", Some(json!({"skip": true}))).await;
+    assert_eq!(r["marked"], 0, "paid previews stay unread");
+
+    // Cancelling hides its previews at once.
+    paid(false).await;
+    assert!(t.highlights().await.iter().all(|id| *id == liked[2]));
+    let (_, r) = t.call(Method::POST, "/api/skip-previews", Some(json!({"skip": true}))).await;
+    assert_eq!(r["marked"], 2);
+    let tree = t.get("/api/tree").await;
+    assert_eq!((unread(tree.clone()), &tree["skip_previews"]), (before - 2, &json!(true)));
+}
+
+#[tokio::test]
 async fn sync_picks_up_new_saves_and_survives_errors() {
     let t = TestApp::new().await;
     let (server, bookmarks) = karakeep().await;
