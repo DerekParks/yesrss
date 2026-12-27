@@ -225,8 +225,10 @@ async fn status(State(state): State<AppState>, user: User) -> AppResult<Json<Val
         .bind(user.id)
         .fetch_one(&state.db)
         .await?;
-    let matched: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM entry_ranks r JOIN entries e ON e.id = r.entry_id WHERE r.saved = 1 AND e.user_id = ?",
+    let (matched, opened, read, engaged): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE r.saved = 1), COUNT(*) FILTER (WHERE e.opened_at IS NOT NULL),
+                COUNT(*) FILTER (WHERE r.saved = 0 AND e.opened_at IS NULL), COUNT(*)
+         FROM entry_ranks r JOIN entries e ON e.id = r.entry_id WHERE r.engaged = 1 AND e.user_id = ?",
     )
     .bind(user.id)
     .fetch_one(&state.db)
@@ -237,7 +239,10 @@ async fn status(State(state): State<AppState>, user: User) -> AppResult<Json<Val
         "last_error": acct.last_error,
         "saves": saves,
         "matched": matched,
-        "needed": crate::ranking::MIN_SAVES,
+        "opened": opened,
+        "read": read,
+        "engaged": engaged,
+        "needed": crate::ranking::MIN_ENGAGED,
     } })))
 }
 
@@ -303,7 +308,8 @@ async fn save_entry(State(state): State<AppState>, user: User, Path(id): Path<i6
         save.insert(&mut tx, user.id).await?;
     }
     sqlx::query(
-        "INSERT INTO entry_ranks (entry_id, saved) VALUES (?, 1) ON CONFLICT (entry_id) DO UPDATE SET saved = 1",
+        "INSERT INTO entry_ranks (entry_id, saved, engaged) VALUES (?, 1, 1)
+         ON CONFLICT (entry_id) DO UPDATE SET saved = 1, engaged = 1",
     )
     .bind(id)
     .execute(&mut *tx)

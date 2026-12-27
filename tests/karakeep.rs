@@ -195,7 +195,7 @@ async fn highlights_follow_saves_and_can_be_finished() {
     assert_eq!(picks.len(), 2, "two per feed, none from the feed that is never saved");
     assert!(picks.iter().all(|id| liked.contains(id)), "{picks:?} {liked:?}");
     let top = &t.get("/api/entries?highlights=true").await["entries"][0];
-    assert_eq!((&top["feed_saved"], &top["feed_seen"]), (&json!(6), &json!(8)));
+    assert_eq!((&top["feed_engaged"], &top["feed_seen"]), (&json!(6), &json!(8)));
     assert_eq!(t.get("/api/tree").await["highlights"], 2);
 
     // Reading one leaves its place empty.
@@ -293,7 +293,7 @@ async fn retention_keeps_the_counts_and_disconnecting_forgets_everything() {
     assert_eq!(feeds::purge_old_entries(&t.state).await.unwrap(), 2);
     t.update().await;
     let top = &t.get("/api/entries?highlights=true").await["entries"][0];
-    assert_eq!((&top["feed_saved"], &top["feed_seen"]), (&json!(6), &json!(8)));
+    assert_eq!((&top["feed_engaged"], &top["feed_seen"]), (&json!(6), &json!(8)));
 
     assert_eq!(t.call(Method::DELETE, "/api/karakeep", None).await.0, StatusCode::NO_CONTENT);
     t.update().await;
@@ -303,4 +303,51 @@ async fn retention_keeps_the_counts_and_disconnecting_forgets_everything() {
         let n: i64 = sqlx::query_scalar(sql).fetch_one(&t.state.db).await.unwrap();
         assert_eq!(n, 0, "{table}");
     }
+}
+
+#[tokio::test]
+async fn reading_and_opening_teach_the_ranking() {
+    let t = TestApp::new().await;
+    let (server, _) = karakeep().await;
+    let (read, ignored) = (t.feed("read").await, t.feed("ignored").await);
+    let mut old = Vec::new();
+    for i in 0..8 {
+        old.push(t.entry(read, &format!("read-old-{i}"), 20).await);
+        t.entry(ignored, &format!("ignored-old-{i}"), 20).await;
+    }
+    let new = [t.entry(read, "read-new", 0).await, t.entry(ignored, "ignored-new", 0).await];
+    t.connect(&server.uri(), KEY).await;
+
+    let report = async |id: i64, body: Value| t.call(Method::POST, &format!("/api/entries/{id}/activity"), Some(body)).await;
+    for id in &old[..3] {
+        assert_eq!(report(*id, json!({"opened": true})).await.0, StatusCode::NO_CONTENT);
+    }
+    // Time adds up over visits; a glance is not enough.
+    for id in &old[3..6] {
+        report(*id, json!({"seconds": 10})).await;
+        report(*id, json!({"seconds": -100})).await;
+    }
+    t.update().await;
+    let acct = t.get("/api/karakeep").await["account"].clone();
+    assert_eq!((&acct["opened"], &acct["read"], &acct["engaged"]), (&json!(3), &json!(0), &json!(3)));
+    assert_eq!(t.highlights().await, Vec::<i64>::new(), "too little to go on");
+
+    for id in &old[3..6] {
+        report(*id, json!({"seconds": 10})).await;
+    }
+    t.update().await;
+    let acct = t.get("/api/karakeep").await["account"].clone();
+    assert_eq!((&acct["opened"], &acct["read"], &acct["matched"]), (&json!(3), &json!(3), &json!(0)));
+    assert_eq!(t.highlights().await, [new[0]]);
+    let top = &t.get("/api/entries?highlights=true").await["entries"][0];
+    assert_eq!((&top["feed_engaged"], &top["feed_seen"], &top["is_saved"]), (&json!(6), &json!(8), &json!(false)));
+
+    assert_eq!(report(9999, json!({"opened": true})).await.0, StatusCode::NOT_FOUND);
+
+    // Retention must not turn articles that were read into ones that were passed over.
+    sqlx::query("UPDATE entries SET published_at = 1, last_seen_at = 1 WHERE id = ?").bind(old[0]).execute(&t.state.db).await.unwrap();
+    assert_eq!(feeds::purge_old_entries(&t.state).await.unwrap(), 1);
+    t.update().await;
+    let top = &t.get("/api/entries?highlights=true").await["entries"][0];
+    assert_eq!((&top["feed_engaged"], &top["feed_seen"]), (&json!(6), &json!(8)));
 }

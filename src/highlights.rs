@@ -1,4 +1,4 @@
-//! Picks a few articles a day that look like the ones the user saves to Karakeep.
+//! Picks a few articles a day that look like the ones the user reads here or saves to Karakeep.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -17,9 +17,15 @@ pub const PICKS_PER_FEED: usize = 2;
 /// and none of the ones that were saved.
 const MIN_SCORE: f64 = -0.75;
 const DAY: i64 = 24 * 60 * 60;
-/// How long a pick stays in the list, and how long an article has to be saved
+/// How long a pick stays in the list, and how long an unread article has to be read
 /// before the ranking treats it as passed over.
 const WINDOW: i64 = 7 * DAY;
+/// An article that was marked as read can still be opened or saved for this long.
+const GRACE: i64 = DAY;
+/// About 240 words a minute.
+const CHARS_PER_SECOND: i64 = 24;
+/// Half of an article's reading time counts as reading it, within these bounds.
+const READ_SECONDS: (i64, i64) = (15, 60);
 const EVERY: Duration = Duration::from_secs(30 * 60);
 
 pub fn spawn(state: AppState) {
@@ -61,6 +67,10 @@ struct Row {
     created_at: i64,
     published_at: i64,
     is_read: bool,
+    read_at: Option<i64>,
+    opened: bool,
+    read_seconds: i64,
+    chars: i64,
     day: Option<i64>,
     pick: bool,
     locked: bool,
@@ -75,6 +85,7 @@ struct Candidate {
     recent: bool,
     handled: bool,
     saved: bool,
+    engaged: bool,
     pick: bool,
     /// A preview from a feed the user doesn't pay for.
     locked: bool,
@@ -85,10 +96,15 @@ fn local_day(ts: i64) -> i64 {
     i64::from(t.with_timezone(&Local).num_days_from_ce())
 }
 
+fn spent_long_enough(seconds: i64, chars: i64) -> bool {
+    seconds >= (chars / CHARS_PER_SECOND / 2).clamp(READ_SECONDS.0, READ_SECONDS.1)
+}
+
 async fn refresh(state: &AppState, user_id: i64) -> AppResult<()> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT e.id, e.feed_id, e.url, e.title, COALESCE(substr(t.body, 1, 3000), '') AS body, e.created_at,
-                e.published_at, e.is_read, r.day, COALESCE(r.pick, 0) AS pick,
+                e.published_at, e.is_read, e.read_at, e.opened_at IS NOT NULL AS opened, e.read_seconds,
+                COALESCE(length(t.body), 0) AS chars, r.day, COALESCE(r.pick, 0) AS pick,
                 e.is_preview AND NOT f.paid AS locked
          FROM entries e JOIN feeds f ON f.id = e.feed_id LEFT JOIN entries_fts t ON t.rowid = e.id LEFT JOIN entry_ranks r ON r.entry_id = e.id
          WHERE e.user_id = ?",
@@ -97,12 +113,12 @@ async fn refresh(state: &AppState, user_id: i64) -> AppResult<()> {
     .fetch_all(&state.db)
     .await?;
     let history: Vec<(i64, u32, u32)> = sqlx::query_as(
-        "SELECT h.feed_id, h.seen, h.saved FROM feed_history h JOIN feeds f ON f.id = h.feed_id WHERE f.user_id = ?",
+        "SELECT h.feed_id, h.seen, h.engaged FROM feed_history h JOIN feeds f ON f.id = h.feed_id WHERE f.user_id = ?",
     )
     .bind(user_id)
     .fetch_all(&state.db)
     .await?;
-    let history = history.into_iter().map(|(id, seen, saved)| (id, FeedCounts { seen, saved })).collect();
+    let history = history.into_iter().map(|(id, seen, engaged)| (id, FeedCounts { seen, engaged })).collect();
     let saves: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT url_key, title_key FROM karakeep_saves WHERE user_id = ?")
             .bind(user_id)
@@ -123,17 +139,18 @@ async fn refresh(state: &AppState, user_id: i64) -> AppResult<()> {
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-    for (c, r) in picked.iter().zip(&ranks).filter(|(c, _)| c.recent || c.saved) {
+    for (c, r) in picked.iter().zip(&ranks).filter(|(c, _)| c.recent || c.engaged) {
         // The entry may have been deleted while the ranking ran.
         sqlx::query(
-            "INSERT INTO entry_ranks (entry_id, day, score, pick, saved, feed_saved, feed_seen, terms)
-             SELECT id, ?, ?, ?, ?, ?, ?, ? FROM entries WHERE id = ?",
+            "INSERT INTO entry_ranks (entry_id, day, score, pick, saved, engaged, feed_engaged, feed_seen, terms)
+             SELECT id, ?, ?, ?, ?, ?, ?, ?, ? FROM entries WHERE id = ?",
         )
         .bind(c.day)
         .bind(r.score)
         .bind(c.pick)
         .bind(c.saved)
-        .bind(r.feed.saved)
+        .bind(c.engaged)
+        .bind(r.feed.engaged)
         .bind(r.feed.seen)
         .bind(r.terms.join(", "))
         .bind(c.id)
@@ -159,6 +176,7 @@ fn rank_rows(
     for r in rows {
         let saved = r.url.as_deref().and_then(url_key).is_some_and(|k| urls.contains(&k))
             || title_key(&r.title).is_some_and(|k| titles.contains(&k));
+        let engaged = saved || r.opened || spent_long_enough(r.read_seconds, r.chars);
         let recent = r.created_at >= now - WINDOW;
         let day = local_day(r.created_at);
         candidates.push(Candidate {
@@ -170,10 +188,18 @@ fn rank_rows(
             // Reading or saving something must not pull a replacement into the list.
             handled: r.is_read || saved || (day < local_day(now) - 1 && ranked_days.contains(&day)),
             saved,
+            engaged,
             pick: r.pick,
             locked: r.locked,
         });
-        docs.push(Doc { feed_id: r.feed_id, title: r.title, body: r.body, saved, settled: !recent });
+        docs.push(Doc {
+            feed_id: r.feed_id,
+            title: r.title,
+            body: r.body,
+            engaged,
+            settled: !recent || r.read_at.is_some_and(|t| t < now - GRACE),
+            age_days: (now - r.published_at) as f64 / DAY as f64,
+        });
     }
     let ranks = ranking::rank(&docs, history).unwrap_or_default();
     if ranks.is_empty() {
@@ -225,7 +251,7 @@ mod tests {
     const TODAY: i64 = 100;
 
     fn candidate(id: i64, feed_id: i64) -> Candidate {
-        Candidate { id, feed_id, day: TODAY, fresh: true, recent: true, handled: false, saved: false, pick: false, locked: false }
+        Candidate { id, feed_id, day: TODAY, fresh: true, recent: true, handled: false, saved: false, engaged: false, pick: false, locked: false }
     }
 
     fn picks(c: &mut [Candidate], scores: &[f64]) -> Vec<i64> {
@@ -235,6 +261,12 @@ mod tests {
             .collect();
         choose(c, &ranks, TODAY);
         c.iter().filter(|c| c.pick).map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn longer_articles_need_longer_to_count_as_read() {
+        let at = |chars| (0..).find(|&s| spent_long_enough(s, chars)).unwrap();
+        assert_eq!([at(0), at(300), at(1_440), at(100_000)], [15, 15, 30, 60]);
     }
 
     #[test]

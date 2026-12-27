@@ -9,7 +9,8 @@ A small, safe, self-hosted feed reader in the spirit of Google Reader.
   FocusReader, Fluent Reader, Newsflash, … Served at both `/api/greader` and `/api/greader.php`,
   so apps pointed at FreshRSS only need the hostname changed.
 - **OPML import/export**, folders and custom titles preserved.
-- **Highlights**: up to ten articles a day picked by what you save to [Karakeep](https://karakeep.app).
+- **Highlights**: up to ten articles a day picked by what you read, and what you save to
+  [Karakeep](https://karakeep.app).
 - RSS 0.9–2.0, Atom, JSON Feed, podcasts (enclosures), YouTube channels (embedded player),
   feed autodiscovery from any web page, full-text search, favicons.
 
@@ -43,14 +44,18 @@ Research notes and prior art: [`docs/research/atproto.md`](docs/research/atproto
 ## Highlights / Karakeep
 
 Connect Karakeep (Settings → Karakeep, with an API key from its Settings → API Keys) and yesrss adds a
-**Highlights** view (`g h`): new articles that look like the ones you save. `Shift+E` marks everything
+**Highlights** view (`g h`): new articles that look like the ones you read and save. `Shift+E` marks everything
 else as read, and `b` saves the open article to Karakeep.
 
 - Bookmarks are matched to feed items by address, or by title when it is long enough to be distinctive.
-  At least five have to match before highlights start.
+  Highlights start once five articles from your feeds have been saved or read.
+- An article counts as read when you follow a link in it or play its media, or when it stays in front of you
+  for half its reading time (at least 15 seconds, at most a minute). Time stops when the tab loses focus, and
+  a pause of over three minutes isn't counted. Only the web UI records this; it stays in the database.
 - The ranking is a small logistic regression, retrained every 30 minutes on this server. It uses how often
-  you save from each feed and the words in each article. Each highlight says why it was picked.
-- An article you haven't saved within a week of its arrival counts as passed over.
+  you read or save from each feed, favouring recent weeks, and the words in each article. Each highlight says why it was picked.
+- An article counts as passed over a day after it's marked as read, or a week after it arrives, unless you
+  read or saved it.
 - Each day gets at most ten highlights, at most two per feed, and fewer when little fits. They stay for
   a week. Reading one doesn't bring in a replacement, so the list can be finished.
 

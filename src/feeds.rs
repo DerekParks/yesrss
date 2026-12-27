@@ -505,13 +505,13 @@ pub async fn purge_old_entries(state: &AppState) -> AppResult<u64> {
     let cutoff = now() - (state.cfg.retention_days as i64) * 24 * 60 * 60;
     let mut tx = begin_write(&state.db).await?;
     sqlx::query(
-        "INSERT INTO feed_history (feed_id, seen, saved)
-         SELECT feed_id, COUNT(*), SUM(EXISTS (SELECT 1 FROM entry_ranks r WHERE r.entry_id = entries.id AND r.saved = 1))
+        "INSERT INTO feed_history (feed_id, seen, engaged)
+         SELECT feed_id, COUNT(*), SUM(EXISTS (SELECT 1 FROM entry_ranks r WHERE r.entry_id = entries.id AND r.engaged = 1))
          FROM entries WHERE is_read = 1 AND is_starred = 0 AND published_at < ?
            AND last_seen_at < (SELECT COALESCE(last_success_at, 0) FROM feeds WHERE feeds.id = entries.feed_id)
            AND user_id IN (SELECT user_id FROM karakeep_accounts)
          GROUP BY feed_id
-         ON CONFLICT (feed_id) DO UPDATE SET seen = seen + excluded.seen, saved = saved + excluded.saved",
+         ON CONFLICT (feed_id) DO UPDATE SET seen = seen + excluded.seen, engaged = engaged + excluded.engaged",
     )
     .bind(cutoff)
     .execute(&mut *tx)

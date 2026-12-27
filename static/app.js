@@ -120,8 +120,8 @@ class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-async function api(method, path, body) {
-  const opts = { method, headers: { 'X-Yesrss': '1' }, credentials: 'same-origin' };
+async function api(method, path, body, extra) {
+  const opts = { ...extra, method, headers: { 'X-Yesrss': '1' }, credentials: 'same-origin' };
   if (body !== undefined) {
     if (typeof body === 'string') {
       opts.body = body;
@@ -464,6 +464,7 @@ function dialog({ title, body, actions, wide, onClose }) {
   dlg.addEventListener('close', () => { dlg.remove(); onClose?.(); });
   document.body.append(dlg);
   dlg.showModal();
+  trackReading();
   return dlg;
 }
 
@@ -775,8 +776,10 @@ async function loadStream() {
   S.byId.clear();
   S.next = null;
   S.done = false;
+  S.loading = false; // a request still running belongs to the previous view
   S.selected = -1;
   S.openId = null;
+  trackReading();
   const main = $('#main');
   if (!main) return;
   const search = $('#search');
@@ -810,6 +813,7 @@ async function loadMore(gen = S.gen) {
     S.next = r.next;
     S.done = !r.next;
     if (S.done) renderEnd();
+    trackReading();
     if (r.entries.some((e) => e.is_highlight)) renderStreamHead();
   } catch (e) {
     if (gen === S.gen) fail(e);
@@ -849,11 +853,11 @@ function renderEnd() {
 function highlightsEmpty(showRead) {
   const acct = S.karakeep.account;
   const settings = h('button', { class: 'btn', onclick: () => openSettings('karakeep') }, 'Karakeep settings');
-  if (!acct) return { title: 'Highlights need Karakeep', msg: 'yesrss learns what to highlight from the articles you save there.', action: settings };
+  if (!acct) return { title: 'Highlights need Karakeep', msg: 'yesrss starts from the articles you saved there and keeps learning from what you read here.', action: settings };
   if (acct.last_error && !acct.synced_at) return { title: 'Karakeep isn’t answering', msg: acct.last_error, action: settings };
   if (!acct.synced_at) return { title: 'Reading your bookmarks', msg: 'The first highlights appear in a minute or two.', action: null };
-  if (acct.matched < acct.needed) {
-    return { title: 'Still learning', msg: `${acct.matched} of your bookmarks came from these feeds. Highlights start at ${acct.needed}.`, action: null };
+  if (acct.engaged < acct.needed) {
+    return { title: 'Still learning', msg: `You’ve read or saved ${acct.engaged} article${acct.engaged === 1 ? '' : 's'} from these feeds. Highlights start at ${acct.needed}.`, action: null };
   }
   return S.prefs.unreadOnly
     ? { title: 'Highlights done', msg: 'Up to ten new ones a day, as articles arrive.', action: showRead }
@@ -871,6 +875,13 @@ function entryEl(e) {
   el.addEventListener('error', (ev) => {
     if (ev.target.tagName === 'IMG' && ev.target.closest('.content')) ev.target.style.display = 'none';
   }, true);
+  const onLink = (ev) => {
+    const link = ev.target.closest('.article a[href]');
+    if (link && !link.getAttribute('href').startsWith('#') && ev.button < 2) markOpened(e.id);
+  };
+  el.addEventListener('click', onLink);
+  el.addEventListener('auxclick', onLink);
+  el.addEventListener('play', () => markOpened(e.id), true);
   fillEntry(el, e);
   return el;
 }
@@ -898,7 +909,7 @@ function fillEntry(el, e) {
 }
 
 function why(e) {
-  const from = e.feed_saved ? `You saved ${e.feed_saved} of ${e.feed_seen} from ${e.feed_title}` : `Nothing saved from ${e.feed_title} yet`;
+  const from = e.feed_engaged ? `You read or saved ${e.feed_engaged} of ${e.feed_seen} from ${e.feed_title}` : `Nothing read or saved from ${e.feed_title} yet`;
   return e.why_terms ? `${from} · ${e.why_terms}` : from;
 }
 
@@ -1048,6 +1059,7 @@ function select(index, { scroll = true } = {}) {
       if (rect.top < mrect.top + headH || rect.bottom > mrect.bottom) el.scrollIntoView({ block: 'nearest' });
     }
   }
+  trackReading();
   if (index >= S.entries.length - 5) loadMore();
 }
 
@@ -1106,8 +1118,61 @@ function onMainScroll() {
       document.querySelector('.entry.selected')?.classList.remove('selected');
       S.selected = current;
       document.querySelector(`.entry[data-id="${S.entries[current].id}"]`)?.classList.add('selected');
+      trackReading();
     }
   });
+}
+
+/* ---------------- reading activity ---------------- */
+
+// A longer pause than this between inputs means the reader has left, so none of it counts.
+const MAX_PAUSE = 3 * 60_000;
+const MIN_REPORT = 2000;
+const reading = { id: null, since: 0, ms: 0 };
+
+function articleInView() {
+  if (!S.user || document.hidden || !document.hasFocus() || document.querySelector('dialog[open]')) return null;
+  if (S.prefs.view === 'list') return S.openId;
+  return S.entries[Math.max(0, S.selected)]?.id ?? null;
+}
+
+// Runs on every input and whenever the article in view changes.
+function trackReading() {
+  const now = performance.now();
+  if (reading.id != null && now - reading.since <= MAX_PAUSE) reading.ms += now - reading.since;
+  reading.since = now;
+  const id = articleInView();
+  if (id === reading.id) return;
+  if (reading.id != null && reading.ms >= MIN_REPORT) reportActivity(reading.id, { seconds: Math.round(reading.ms / 1000) });
+  reading.id = id;
+  reading.ms = 0;
+}
+
+const opened = new Set();
+function markOpened(id) {
+  if (opened.has(id)) return;
+  opened.add(id);
+  reportActivity(id, { opened: true });
+}
+
+function reportActivity(id, activity) {
+  // The page may be closing. Losing a report doesn't matter enough to show an error.
+  api('POST', `/entries/${id}/activity`, activity, { keepalive: true }).catch(() => {});
+}
+
+function startTracking() {
+  for (const type of ['pointermove', 'pointerdown', 'touchmove', 'wheel', 'keydown', 'scroll']) {
+    document.addEventListener(type, trackReading, { capture: true, passive: true });
+  }
+  document.addEventListener('visibilitychange', trackReading);
+  window.addEventListener('focus', trackReading);
+  window.addEventListener('pagehide', trackReading);
+  window.addEventListener('blur', () => setTimeout(() => {
+    trackReading();
+    // Clicking an embedded player moves focus into its frame, which is the only sign of it here.
+    const entry = document.activeElement?.tagName === 'IFRAME' && document.activeElement.closest('.entry');
+    if (entry) markOpened(Number(entry.dataset.id));
+  }));
 }
 
 /* ---------------- sidebar navigation ---------------- */
@@ -1202,7 +1267,7 @@ function onKey(ev) {
     Enter: () => cur && (S.prefs.view === 'list' ? toggleOpen(cur.id) : null),
     s: () => cur && toggleStar(cur),
     m: () => cur && setRead(cur, !cur.is_read),
-    v: () => cur?.url && window.open(cur.url, '_blank', 'noopener,noreferrer'),
+    v: () => { if (cur?.url) { markOpened(cur.id); window.open(cur.url, '_blank', 'noopener,noreferrer'); } },
     l: () => cur && toggleLike(cur),
     b: () => cur && saveToKarakeep(cur),
     E: () => markRestRead(),
@@ -1414,7 +1479,7 @@ const SETTINGS = {
       const btn = h('button', { class: 'btn primary', type: 'submit' }, icon('bookmark', 'sm'), 'Connect');
       return [h('section', {},
         h('h4', {}, 'Connect Karakeep'),
-        h('p', {}, 'yesrss compares your bookmarks with your feeds and highlights up to ten new articles a day that you’re likely to save. The ranking runs on this server.'),
+        h('p', {}, 'yesrss compares your bookmarks and what you read here with your feeds, and highlights up to ten new articles a day. The ranking runs on this server.'),
         h('form', {
           onsubmit: async (ev) => {
             ev.preventDefault();
@@ -1440,6 +1505,7 @@ const SETTINGS = {
       h('p', {}, acct.synced_at
         ? `${acct.saves.toLocaleString()} bookmarks, ${acct.matched.toLocaleString()} of them from articles in your feeds. Checked ${agoLong(acct.synced_at)}.`
         : 'Reading your bookmarks…'),
+      acct.synced_at && h('p', {}, `Highlights also learn from what you read here: ${acct.opened.toLocaleString()} opened, ${acct.read.toLocaleString()} more read in yesrss. Updated every half hour.`),
       acct.last_error && h('div', { class: 'error-text' }, `Last check failed: ${acct.last_error}`),
       h('button', {
         class: 'btn danger', onclick: async () => {
@@ -1614,6 +1680,7 @@ async function start() {
   applyPrefs();
   window.addEventListener('hashchange', () => { if (S.user) loadStream(); });
   document.addEventListener('keydown', onKey);
+  startTracking();
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.user) loadTree().catch(() => {}); });
   try {
     const r = await api('GET', '/session');

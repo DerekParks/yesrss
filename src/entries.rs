@@ -69,7 +69,7 @@ pub struct EntryRow {
     pub is_preview: bool,
     pub is_highlight: bool,
     pub is_saved: bool,
-    pub feed_saved: i64,
+    pub feed_engaged: i64,
     pub feed_seen: i64,
     pub why_terms: String,
 }
@@ -171,7 +171,7 @@ pub async fn list(db: &SqlitePool, f: &Filter) -> AppResult<(Vec<EntryRow>, Opti
                 e.enclosure_type, e.published_at, e.created_at, e.is_read, e.is_starred, e.like_uri,
                 e.is_preview,
                 e.id IN (SELECT entry_id FROM highlights) AS is_highlight, COALESCE(r.saved, 0) AS is_saved,
-                COALESCE(r.feed_saved, 0) AS feed_saved, COALESCE(r.feed_seen, 0) AS feed_seen,
+                COALESCE(r.feed_engaged, 0) AS feed_engaged, COALESCE(r.feed_seen, 0) AS feed_seen,
                 COALESCE(r.terms, '') AS why_terms
          FROM entries e JOIN feeds f ON f.id = e.feed_id LEFT JOIN folders fo ON fo.id = f.folder_id
               LEFT JOIN entry_ranks r ON r.entry_id = e.id",
@@ -231,6 +231,20 @@ pub async fn set_starred(db: &SqlitePool, user_id: i64, ids: &[i64], starred: bo
     }
     qb.push(")");
     Ok(qb.build().execute(db).await?.rows_affected())
+}
+
+/// Adds to what the ranking knows about how the user read an entry. Returns whether the entry exists.
+pub async fn record_activity(db: &SqlitePool, user_id: i64, id: i64, seconds: i64, opened: bool) -> AppResult<bool> {
+    let res = sqlx::query(
+        "UPDATE entries SET read_seconds = read_seconds + ?, opened_at = COALESCE(opened_at, ?) WHERE id = ? AND user_id = ?",
+    )
+    .bind(seconds)
+    .bind(opened.then(now))
+    .bind(id)
+    .bind(user_id)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 #[derive(Debug, Clone, Copy, Default)]

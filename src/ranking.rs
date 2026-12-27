@@ -1,19 +1,24 @@
-//! Predicts which articles a reader will save, from the ones they saved before.
+//! Predicts which articles someone will read or save, from the ones they read or saved before.
 //!
-//! A logistic regression over three things: how often posts from the feed get saved,
-//! the words in the post, and its length. The feed's save rate does most of the work;
+//! A logistic regression over three things: how often they do that with the feed,
+//! the words in the post, and its length. The feed's rate does most of the work;
 //! the words mostly help order posts within one feed.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-/// Below this many saved articles there is nothing useful to learn from.
-pub const MIN_SAVES: usize = 5;
+/// Below this many articles read or saved there is nothing useful to learn from.
+pub const MIN_ENGAGED: usize = 5;
 const MAX_BODY_CHARS: usize = 3000;
 const MIN_DOC_FREQ: u32 = 3;
 const MAX_DOC_SHARE: f64 = 0.3;
-/// How many average posts a feed's save rate is blended with.
+/// How many average posts a feed's rate is blended with.
 const PRIOR_STRENGTH: f64 = 5.0;
+/// An article counts half as much toward its feed's rate after this many days, so the rate
+/// follows what the reader does now.
+const HALF_LIFE_DAYS: f64 = 30.0;
+/// The age given to articles that are no longer stored.
+const HISTORY_DAYS: f64 = 90.0;
 const MAX_NEWTON_STEPS: usize = 20;
 const MAX_CG_STEPS: usize = 60;
 const WHY_TERMS: usize = 3;
@@ -36,15 +41,17 @@ pub struct Doc {
     pub feed_id: i64,
     pub title: String,
     pub body: String,
-    pub saved: bool,
-    /// Old enough to count as passed over if it was not saved.
+    /// The user read, opened or saved it.
+    pub engaged: bool,
+    /// Counts as passed over if the user did not engage with it.
     pub settled: bool,
+    pub age_days: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FeedCounts {
     pub seen: u32,
-    pub saved: u32,
+    pub engaged: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,25 +63,36 @@ pub struct Ranked {
 
 type Sparse = Vec<(u32, f64)>;
 
-/// Scores every document, or returns `None` when there are too few saves to learn from.
+/// Scores every document, or returns `None` when there are too few engaged ones to learn from.
 /// `history` holds counts for articles that are no longer stored.
 pub fn rank(docs: &[Doc], history: &HashMap<i64, FeedCounts>) -> Option<Vec<Ranked>> {
-    let train: Vec<usize> = (0..docs.len()).filter(|&i| docs[i].saved || docs[i].settled).collect();
-    let positives = train.iter().filter(|&&i| docs[i].saved).count();
-    if positives < MIN_SAVES || positives == train.len() {
+    let train: Vec<usize> = (0..docs.len()).filter(|&i| docs[i].engaged || docs[i].settled).collect();
+    let positives = train.iter().filter(|&&i| docs[i].engaged).count();
+    if positives < MIN_ENGAGED || positives == train.len() {
         return None;
     }
 
     let mut feeds = history.clone();
+    // Seen and engaged, weighted by age.
+    let recency = |days: f64| 0.5_f64.powf(days.max(0.0) / HALF_LIFE_DAYS);
+    let mut rates: HashMap<i64, (f64, f64)> = history
+        .iter()
+        .map(|(&id, c)| (id, (f64::from(c.seen) * recency(HISTORY_DAYS), f64::from(c.engaged) * recency(HISTORY_DAYS))))
+        .collect();
     for &i in &train {
-        let c = feeds.entry(docs[i].feed_id).or_default();
+        let d = &docs[i];
+        let c = feeds.entry(d.feed_id).or_default();
         c.seen += 1;
-        c.saved += u32::from(docs[i].saved);
+        c.engaged += u32::from(d.engaged);
+        let w = recency(d.age_days);
+        let r = rates.entry(d.feed_id).or_default();
+        r.0 += w;
+        r.1 += if d.engaged { w } else { 0.0 };
     }
-    let (seen, saved) = feeds.values().fold((0.0, 0.0), |(n, p), c| (n + f64::from(c.seen), p + f64::from(c.saved)));
-    let base = saved / seen;
-    let logit = |saved: f64, seen: f64| {
-        let p = ((saved + base * PRIOR_STRENGTH) / (seen + PRIOR_STRENGTH)).clamp(1e-4, 1.0 - 1e-4);
+    let (seen, engaged) = rates.values().fold((0.0, 0.0), |(n, p), r| (n + r.0, p + r.1));
+    let base = engaged / seen;
+    let logit = |engaged: f64, seen: f64| {
+        let p = ((engaged + base * PRIOR_STRENGTH) / (seen + PRIOR_STRENGTH)).clamp(1e-4, 1.0 - 1e-4);
         (p / (1.0 - p)).ln()
     };
 
@@ -90,10 +108,10 @@ pub fn rank(docs: &[Doc], history: &HashMap<i64, FeedCounts>) -> Option<Vec<Rank
         .zip(&words)
         .enumerate()
         .map(|(i, (d, w))| {
-            let c = feeds.get(&d.feed_id).copied().unwrap_or_default();
-            let own = f64::from(u8::from(in_train[i]));
-            let own_save = if in_train[i] && d.saved { 1.0 } else { 0.0 };
-            [logit(f64::from(c.saved) - own_save, f64::from(c.seen) - own), (w.len() as f64).ln_1p()]
+            let (seen, engaged) = rates.get(&d.feed_id).copied().unwrap_or_default();
+            let own = if in_train[i] { recency(d.age_days) } else { 0.0 };
+            let own_engaged = if d.engaged { own } else { 0.0 };
+            [logit((engaged - own_engaged).max(0.0), (seen - own).max(0.0)), (w.len() as f64).ln_1p()]
         })
         .collect();
     let scale = Scale::fit(train.iter().map(|&i| dense[i]));
@@ -110,7 +128,7 @@ pub fn rank(docs: &[Doc], history: &HashMap<i64, FeedCounts>) -> Option<Vec<Rank
         })
         .collect();
     let x: Vec<&Sparse> = train.iter().map(|&i| &rows[i]).collect();
-    let y: Vec<bool> = train.iter().map(|&i| docs[i].saved).collect();
+    let y: Vec<bool> = train.iter().map(|&i| docs[i].engaged).collect();
     let w = fit(&x, &y, terms as usize + 3);
 
     Some(
@@ -232,7 +250,7 @@ fn inner(a: &[f64], b: &[f64]) -> f64 {
 fn fit(x: &[&Sparse], y: &[bool], dims: usize) -> Vec<f64> {
     let pos = y.iter().filter(|&&v| v).count() as f64;
     let n = y.len() as f64;
-    let weight = |saved: bool| n / (2.0 * if saved { pos } else { n - pos });
+    let weight = |engaged: bool| n / (2.0 * if engaged { pos } else { n - pos });
     let loss = |w: &[f64]| {
         let fit: f64 = x
             .iter()
@@ -314,11 +332,11 @@ fn fit(x: &[&Sparse], y: &[bool], dims: usize) -> Vec<f64> {
 mod tests {
     use super::*;
 
-    fn doc(feed_id: i64, title: &str, saved: bool) -> Doc {
-        Doc { feed_id, title: title.into(), body: String::new(), saved, settled: true }
+    fn doc(feed_id: i64, title: &str, engaged: bool) -> Doc {
+        Doc { feed_id, title: title.into(), body: String::new(), engaged, settled: true, age_days: 10.0 }
     }
 
-    /// Feed 1 is saved half the time, always for housing; feed 2 never is.
+    /// Feed 1 is read half the time, always for housing; feed 2 never is.
     fn corpus() -> Vec<Doc> {
         let mut docs = Vec::new();
         for _ in 0..10 {
@@ -340,9 +358,9 @@ mod tests {
         let r = rank(&docs, &HashMap::new()).unwrap();
         let s: Vec<f64> = r[n..].iter().map(|r| r.score).collect();
         assert!(s[0] > s[1], "topic orders posts within a feed: {s:?}");
-        assert!(s[1] > s[2], "feed save rate orders the same post: {s:?}");
-        assert!(s[3] > s[2], "an unknown feed beats one that is never saved: {s:?}");
-        assert_eq!(r[n].feed, FeedCounts { seen: 20, saved: 10 });
+        assert!(s[1] > s[2], "the feed's rate orders the same post: {s:?}");
+        assert!(s[3] > s[2], "an unknown feed beats one that is never read: {s:?}");
+        assert_eq!(r[n].feed, FeedCounts { seen: 20, engaged: 10 });
         assert_eq!(r[n].terms, ["zoning"]);
     }
 
@@ -351,16 +369,31 @@ mod tests {
         let mut docs = corpus();
         docs.push(Doc { settled: false, ..doc(3, "football fight", false) });
         let before = rank(&docs, &HashMap::new()).unwrap().pop().unwrap();
-        let history = HashMap::from([(3, FeedCounts { seen: 10, saved: 9 })]);
+        let history = HashMap::from([(3, FeedCounts { seen: 10, engaged: 9 })]);
         let after = rank(&docs, &history).unwrap().pop().unwrap();
         assert!(after.score > before.score);
-        assert_eq!(after.feed, FeedCounts { seen: 10, saved: 9 });
+        assert_eq!(after.feed, FeedCounts { seen: 10, engaged: 9 });
     }
 
     #[test]
-    fn needs_some_saves() {
+    fn needs_some_engagement() {
         let docs: Vec<Doc> = (0..20).map(|i| doc(1, "post", i < 4)).collect();
         assert!(rank(&docs, &HashMap::new()).is_none());
         assert!(rank(&[], &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn recent_behaviour_counts_for_more() {
+        let mut docs = corpus();
+        for i in 0..20 {
+            // Feed 3 used to be read and feed 4 is read now, equally often.
+            docs.push(Doc { age_days: if i < 10 { 80.0 } else { 5.0 }, ..doc(3, "gadget review", i < 10) });
+            docs.push(Doc { age_days: if i < 10 { 80.0 } else { 5.0 }, ..doc(4, "gadget review", i >= 10) });
+        }
+        docs.extend([3, 4].map(|feed| Doc { settled: false, ..doc(feed, "gadget review", false) }));
+        let r = rank(&docs, &HashMap::new()).unwrap();
+        let [old, new] = &r[r.len() - 2..] else { unreachable!() };
+        assert_eq!(old.feed, new.feed);
+        assert!(new.score > old.score);
     }
 }

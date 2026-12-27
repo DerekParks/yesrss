@@ -20,6 +20,7 @@ use crate::state::AppState;
 
 const DEFAULT_PAGE: i64 = 40;
 const MAX_PAGE: i64 = 200;
+const MAX_ACTIVITY_SECONDS: i64 = 60 * 60;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -32,6 +33,7 @@ pub fn router() -> Router<AppState> {
         .route("/entries", get(list_entries))
         .route("/entries/mark-read", post(mark_read))
         .route("/entries/{id}", patch(update_entry))
+        .route("/entries/{id}/activity", post(record_activity))
         .route("/skip-previews", post(skip_previews))
         .route("/discover", post(discover))
         .route("/feeds", post(add_feed))
@@ -258,6 +260,28 @@ async fn update_entry(
         entries::set_starred(&state.db, user.id, &[id], starred).await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Activity {
+    #[serde(default)]
+    seconds: i64,
+    #[serde(default)]
+    opened: bool,
+}
+
+async fn record_activity(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<i64>,
+    Json(a): Json<Activity>,
+) -> AppResult<StatusCode> {
+    let seconds = a.seconds.clamp(0, MAX_ACTIVITY_SECONDS);
+    if entries::record_activity(&state.db, user.id, id, seconds, a.opened).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
 }
 
 #[derive(Deserialize)]
